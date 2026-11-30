@@ -40,6 +40,7 @@ import {
   DEFAULT_LAYOUT,
   MARGIN,
   PANE_SIZE,
+  PANE_TITLE_BAR_HEIGHT,
   PANES,
   ROW_HEIGHT,
 } from './settings';
@@ -50,6 +51,7 @@ import ConnectionIndicator from './topbar/ConnectionIndicator';
 import EnvControls from './topbar/EnvControls';
 import FilterControls from './topbar/FilterControls';
 import ViewControls from './topbar/ViewControls';
+import WorkspaceBadge from './topbar/WorkspaceBadge';
 import WidthProvider from './Width';
 
 const jsonpatch = require('fast-json-patch');
@@ -68,9 +70,18 @@ const safeJsonParse = (raw, fallback, onError) => {
   }
 };
 
+// Only a /compare/ page joins several envs with '+'; an env name may contain
+// it too. The route is whichever of /env/ and /compare/ comes first.
+const isComparePage = () => {
+  const path = window.location.pathname || '';
+  const env = path.indexOf('/env/');
+  const compare = path.indexOf('/compare/');
+  return compare !== -1 && (env === -1 || compare < env);
+};
+
 var use_envs = null;
 if (ACTIVE_ENV !== '') {
-  if (ACTIVE_ENV.indexOf('+') > -1) {
+  if (isComparePage()) {
     // Compare case
     use_envs = ACTIVE_ENV.split('+');
   } else {
@@ -98,7 +109,6 @@ const PaneWrapper = React.memo(
     defaultHeight,
   }) {
     const { width, height, ref } = useResizeDetector();
-    const PANE_TITLE_BAR_HEIGHT = 14;
 
     const finalWidth =
       width !== undefined && width > 0 ? width - 2 : defaultWidth;
@@ -208,7 +218,13 @@ const App = () => {
   const savedStateRecoveryToastShown = useRef(false);
   const serverLayoutErrorToastShown = useRef(false);
   const latestRef = useRef({});
-  latestRef.current = { selection, sessionInfo, filterString, focusedPaneID };
+  latestRef.current = {
+    selection,
+    sessionInfo,
+    filterString,
+    focusedPaneID,
+    storeData,
+  };
 
   // --------------------- //
   // grid helper functions //
@@ -289,22 +305,27 @@ const App = () => {
       _timeoutID.current = setTimeout(processBatchedPanes, 100);
       return;
     }
-    let newPanes = Object.assign({}, storeData.panes);
-    let newLayout = storeData.layout.slice();
+    let base = latestRef.current.storeData;
+    let newPanes = Object.assign({}, base.panes);
+    let newLayout = base.layout.slice();
 
     let pendingPanes = _pendingPanes.current;
     _pendingPanesVersions.current = {};
     _pendingPanes.current = [];
-    pendingPanes.forEach((pane) => {
-      processPane(pane, newPanes, newLayout);
-    });
     _timeoutID.current = null;
 
-    setStoreData((prev) => ({
-      ...prev,
+    let layoutChanged = false;
+    pendingPanes.forEach((pane) => {
+      if (processPane(pane, newPanes, newLayout)) layoutChanged = true;
+    });
+
+    let nextStoreData = {
+      ...base,
       panes: newPanes,
-      layout: newLayout,
-    }));
+      layout: layoutChanged ? newLayout : base.layout,
+    };
+    latestRef.current.storeData = nextStoreData;
+    setStoreData(nextStoreData);
   };
 
   // process single pane
@@ -327,6 +348,7 @@ const App = () => {
     }
 
     let exists = newPane.id in newPanes;
+    let prevPane = exists ? newPanes[newPane.id] : null;
     newPanes[newPane.id] = newPane;
 
     if (!exists) {
@@ -347,7 +369,8 @@ const App = () => {
           h = PANE_SIZE[newPane.type][1];
 
         if (newPane.width) w = p2w(newPane.width);
-        if (newPane.height) h = Math.ceil(p2h(newPane.height + 14));
+        if (newPane.height)
+          h = Math.ceil(p2h(newPane.height + PANE_TITLE_BAR_HEIGHT));
         if (newPane.content && newPane.content.caption) h += 1;
 
         _bin.current.content.push({
@@ -373,20 +396,41 @@ const App = () => {
       }
 
       newLayout.push(paneLayout);
-    } else {
-      let currLayout = getLayoutItem(newLayout, newPane.id);
-      if (newPane.width) currLayout.w = p2w(newPane.width);
-      if (newPane.height) currLayout.h = Math.ceil(p2h(newPane.height + 14));
-      if (newPane.content && newPane.content.caption) currLayout.h += 1;
+      return true;
     }
+
+    let currLayout = getLayoutItem(newLayout, newPane.id);
+    if (!currLayout) return false;
+
+    let prev = prevPane || {};
+    let hadCaption = Boolean(prev.content && prev.content.caption);
+    let hasCaption = Boolean(newPane.content && newPane.content.caption);
+
+    let w =
+      newPane.width && newPane.width !== prev.width
+        ? p2w(newPane.width)
+        : currLayout.w;
+    let h = currLayout.h;
+    if (
+      newPane.height &&
+      (newPane.height !== prev.height || hasCaption !== hadCaption)
+    ) {
+      h = Math.ceil(p2h(newPane.height + PANE_TITLE_BAR_HEIGHT));
+      if (hasCaption) h += 1;
+    }
+    if (w === currLayout.w && h === currLayout.h) return false;
+
+    newLayout[newLayout.indexOf(currLayout)] = { ...currLayout, w: w, h: h };
+    return true;
   };
 
   // Apply patch or queries window depending on if we know of the window
   // to be processed soon and matching the expected version.
   const updateWindow = (cmd) => {
+    let knownPanes = latestRef.current.storeData.panes;
     if (
-      (cmd.win in storeData.panes &&
-        cmd.version == storeData.panes[cmd.win].version + 1) ||
+      (cmd.win in knownPanes &&
+        cmd.version == knownPanes[cmd.win].version + 1) ||
       (cmd.win in _pendingPanesVersions.current &&
         cmd.version == _pendingPanesVersions.current[cmd.win] + 1)
     ) {
@@ -542,45 +586,62 @@ const App = () => {
     localStorage.setItem('envIDs', JSON.stringify(selectedNodes));
     sendEnvQuery(selectedNodes, showAllEnvWindows);
   };
-  const onEnvDelete = (env2delete, previousEnv) => {
-    if (env2delete === previousEnv) {
-      previousEnv = 'main';
+  const onEnvDelete = (envsToDelete, previousEnv) => {
+    const fallbackEnv =
+      selection.envIDs.find((env) => !envsToDelete.includes(env)) || 'main';
+    const sentEnvs = envsToDelete.filter((env) =>
+      sendEnvDelete(env, env === previousEnv ? fallbackEnv : previousEnv)
+    );
+    if (sentEnvs.length === 0) {
+      return [];
     }
 
-    setSelection((prev) => {
-      let EnvIds = prev.envIDs.filter((env) => env !== env2delete);
-      return {
+    const deletedEnvs = new Set(sentEnvs);
+    const remainingEnvIDs = selection.envIDs.filter(
+      (env) => !deletedEnvs.has(env)
+    );
+    const nextEnvIDs = remainingEnvIDs.length > 0 ? remainingEnvIDs : ['main'];
+    const selectionChanged = remainingEnvIDs.length !== selection.envIDs.length;
+
+    if (selectionChanged) {
+      setSelection((prev) => ({
         ...prev,
-        envIDs: EnvIds,
-      };
-    });
+        envIDs: nextEnvIDs,
+        layoutID: deletedEnvs.has(prev.envIDs[0])
+          ? DEFAULT_LAYOUT
+          : prev.layoutID,
+      }));
+      localStorage.setItem('envIDs', JSON.stringify(nextEnvIDs));
+    }
 
     setStoreMeta((prev) => {
       const layoutLists = new Map(prev.layoutLists);
-      layoutLists.delete(env2delete);
       const tagsByEnv = { ...prev.tagsByEnv };
-      delete tagsByEnv[env2delete];
-      let EnvIds = prev.envList.filter((env) => env !== env2delete);
+      deletedEnvs.forEach((env) => {
+        layoutLists.delete(env);
+        delete tagsByEnv[env];
+      });
       return {
         ...prev,
-        envList: EnvIds,
+        envList: prev.envList.filter((env) => !deletedEnvs.has(env)),
         layoutLists: layoutLists,
         tagsByEnv: tagsByEnv,
       };
     });
 
-    setStoreData((prev) => {
-      if (selection.envIDs.includes(env2delete)) {
-        return {
-          ...prev,
-          panes: {},
-          layout: [],
-        };
-      }
-      return prev;
-    });
+    if (selectionChanged) {
+      setStoreData((prev) => ({
+        ...prev,
+        panes: {},
+        layout: [],
+      }));
+      setFocusedPaneID(null);
+    }
 
-    sendEnvDelete(env2delete, previousEnv);
+    if (selectionChanged) {
+      sendEnvQuery(nextEnvIDs, showAllEnvWindows);
+    }
+    return sentEnvs;
   };
 
   const onTagsSave = (env, tags) => {
@@ -671,7 +732,7 @@ const App = () => {
       // resets to default layout (same as during pane creation)
       panelayout.w = pane.width ? p2w(pane.width) : PANE_SIZE[pane.type][0];
       panelayout.h = pane.height
-        ? Math.ceil(p2h(pane.height + 14))
+        ? Math.ceil(p2h(pane.height + PANE_TITLE_BAR_HEIGHT))
         : PANE_SIZE[pane.type][1];
       if (pane.content && pane.content.caption) panelayout.h += 1;
 
@@ -965,6 +1026,8 @@ const App = () => {
   const onWidthChange = (width, cols) => {
     windowSize.current.cols = cols;
     windowSize.current.width = width;
+    // repack panes that were placed against the previous width
+    if (mounted.current) relayout();
   };
 
   let panes = useMemo(() => {
@@ -1215,22 +1278,20 @@ const App = () => {
       {modals}
       <div className="navbar-form navbar-default">
         <span className="navbar-brand visdom-title">visdom</span>
-        <span className="vertical-line" />
-        &nbsp;&nbsp;
+        <span className="topbar-divider" />
         {envControls}
-        &nbsp;&nbsp;
-        <span className="vertical-line" />
-        &nbsp;&nbsp;
+        <span className="topbar-divider" />
         {viewControls}
-        <span
-          style={{
-            float: 'right',
-          }}
-        >
-          {filterControl}
-          &nbsp;&nbsp;
-          {connectionIndicator}
-        </span>
+        <span className="topbar-spacer" />
+        {filterControl}
+        <span className="topbar-divider" />
+        {window.VISDOM_CLOUD ? (
+          <>
+            <WorkspaceBadge slug={window.VISDOM_CLOUD.slug} />
+            <span className="topbar-divider" />
+          </>
+        ) : null}
+        {connectionIndicator}
       </div>
       <div
         tabIndex="-1"

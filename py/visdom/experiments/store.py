@@ -124,9 +124,17 @@ def _rank_key(entry, descending):
     scoring the same keep the order they were scanned in, whichever direction
     the sort runs — the property a stable ``list.sort`` used to provide, which
     selecting through a heap does not.
+
+    The type tag from :func:`_order_key` is negated for the same reason: it
+    groups numbers ahead of everything else, and reversing the comparison would
+    otherwise reverse that grouping too, ranking a run whose value is a string
+    above the run holding the highest number.
     """
     seq, value, _ = entry
-    return (_order_key(value), -seq if descending else seq)
+    kind, number, text = _order_key(value)
+    if descending:
+        return (-kind, number, text, -seq)
+    return (kind, number, text, seq)
 
 
 def _rank(entries, descending, keep=None):
@@ -149,7 +157,7 @@ def _rank(entries, descending, keep=None):
 class ExperimentStore:
     """Read/write experiment metadata attached to environments via a DataStore."""
 
-    def __init__(self, datastore, env_provider=None):
+    def __init__(self, datastore, env_provider=None, persist=None):
         """Create a store backed by ``datastore`` (a :class:`DataStore`).
 
         ``env_provider`` is an optional callable ``env_id -> env | None`` that
@@ -158,6 +166,14 @@ class ExperimentStore:
         fresh copy off disk, so persisting an experiment cannot overwrite the
         env file with a snapshot that is missing windows created — or reviving
         windows closed — since the file was last written.
+
+        ``persist`` is an optional callable ``(env_id, env) -> None`` that
+        stands in for the store's own ``datastore.save_env``. A caller that
+        passes one owns the write: the store applies the change to the env and
+        hands it over, but touches no storage itself. The server passes one so
+        that the change lands on the environment it is serving, on the IOLoop
+        where every other writer of that environment is serialised, while the
+        file write it implies is queued onto the storage worker afterwards.
         """
         if not isinstance(datastore, DataStore):
             raise TypeError(
@@ -165,6 +181,7 @@ class ExperimentStore:
             )
         self.datastore = datastore
         self.env_provider = env_provider
+        self.persist = persist
 
     def _read(self, env_id):
         """Return ``(env, Experiment|None)`` for ``env_id``.
@@ -233,7 +250,10 @@ class ExperimentStore:
     def _write(self, env_id, env, experiment):
         """Attach ``experiment`` to ``env`` and persist it; return the experiment."""
         env[METADATA_KEY] = experiment.to_dict()
-        self.datastore.save_env(env_id, env)
+        if self.persist is None:
+            self.datastore.save_env(env_id, env)
+        else:
+            self.persist(env_id, env)
         return experiment
 
     @staticmethod
@@ -282,12 +302,44 @@ class ExperimentStore:
 
     def log_metric(self, env_id, key, value, step=None):
         """Append a metric to ``env_id``'s experiment, creating it if needed."""
+        return self.log_metrics(env_id, ((key, value),), step=step)
+
+    def log_metrics(self, env_id, observations, step=None):
+        """Append several observations in one read-append-write, creating as needed.
+
+        ``observations`` is a mapping or an iterable of ``(key, value)`` pairs,
+        all recorded at the same ``step``. A request logging three metrics at
+        one step used to be three read-append-writes, each of them re-reading
+        and re-persisting the series the other two were appending to; they now
+        share one.
+
+        Sharing the write costs the caller nothing, because an observation
+        cannot be refused on its own: everything that can reject this call --
+        an experiment that will not read, one already in a terminal state --
+        is decided before the first observation is appended, so either every
+        one of them is recorded or none is and nothing is written at all. That
+        is what lets ``/experiments/log`` go on reporting a rejection only
+        after what applied has been persisted; there is no "what applied" left
+        to lose.
+
+        A batch with nothing in it records nothing, so it creates nothing and
+        writes nothing: an experiment is brought into being by an observation,
+        and a run that was never logged to has no business appearing in a
+        search. A terminal experiment still refuses the call, because what is
+        being refused is the attempt, not the observations it carried.
+        """
+        items = list(
+            observations.items() if hasattr(observations, "items") else observations
+        )
         env, experiment = self._read(env_id)
+        if experiment is not None:
+            self._reject_if_terminal(env_id, experiment)
+        if not items:
+            return experiment
         if experiment is None:
             experiment = Experiment(env_id=env_id, name=env_id)
-        else:
-            self._reject_if_terminal(env_id, experiment)
-        experiment.add_metric(key, value, step)
+        for key, value in items:
+            experiment.add_metric(key, value, step)
         return self._write(env_id, env, experiment)
 
     def update_tags(self, env_id, tags, append=False, env_data=None):

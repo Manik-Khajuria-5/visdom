@@ -10,6 +10,7 @@
 Provides simple entrypoints to set up and run the main visdom server.
 """
 
+import asyncio
 import atexit
 import argparse
 import getpass
@@ -21,7 +22,6 @@ import ssl
 import sys
 import errno
 import socket
-from tornado import ioloop
 import tornado.httpserver
 import tornado.netutil
 from visdom.server.app import Application
@@ -30,6 +30,8 @@ from visdom.server.defaults import (
     DEFAULT_ENV_PATH,
     DEFAULT_HOSTNAME,
     DEFAULT_PORT,
+    DEFAULT_ENV_IDLE_SECONDS,
+    MIN_ENV_IDLE_SECONDS,
     DEFAULT_SAVE_INTERVAL,
     DEFAULT_SAVE_THRESHOLD,
 )
@@ -88,8 +90,142 @@ def start_server(
     ssl_keyfile=None,
     save_interval=DEFAULT_SAVE_INTERVAL,
     save_threshold=DEFAULT_SAVE_THRESHOLD,
+    internal_port=None,
+    internal_ssl_certfile=None,
+    internal_ssl_keyfile=None,
+    env_idle_seconds=DEFAULT_ENV_IDLE_SECONDS,
 ):
     logging.info("Server started")
+    # Reading the certificate before anything is constructed keeps a bad path
+    # from leaving a storage worker and an open port behind.
+    ssl_ctx = _build_ssl_context(ssl_certfile, ssl_keyfile)
+    internal_ssl_ctx = _build_internal_ssl_context(
+        internal_port, internal_ssl_certfile, internal_ssl_keyfile
+    )
+    asyncio.run(
+        _serve(
+            port=port,
+            hostname=hostname,
+            base_url=base_url,
+            env_path=env_path,
+            readonly=readonly,
+            print_func=print_func,
+            user_credential=user_credential,
+            use_frontend_client_polling=use_frontend_client_polling,
+            bind_local=bind_local,
+            eager_data_loading=eager_data_loading,
+            ssl_ctx=ssl_ctx,
+            save_interval=save_interval,
+            save_threshold=save_threshold,
+            env_idle_seconds=env_idle_seconds,
+            internal_port=internal_port,
+            internal_ssl_ctx=internal_ssl_ctx,
+        )
+    )
+
+
+def _build_internal_ssl_context(internal_port, certfile, keyfile):
+    if internal_port is None:
+        return None
+    if not (certfile and keyfile):
+        raise ValueError(
+            "the internal port is only served over TLS: pass "
+            "internal_ssl_certfile and internal_ssl_keyfile"
+        )
+    return _build_ssl_context(certfile, keyfile)
+
+
+def _build_ssl_context(ssl_certfile, ssl_keyfile):
+    """Load the certificate pair, or return ``None`` when TLS is not configured.
+
+    Half a pair is a configuration error, not "TLS off". ``main`` already
+    rejects it at the command line, but ``start_server`` takes the two paths as
+    independent arguments, so a direct caller that sets only one would otherwise
+    get a plain ``HTTPServer`` advertising ``http`` -- serving in the clear
+    exactly where it asked for TLS.
+    """
+    if bool(ssl_certfile) != bool(ssl_keyfile):
+        raise ValueError("ssl_certfile and ssl_keyfile must be provided together")
+    if not (ssl_certfile and ssl_keyfile):
+        return None
+    if not os.path.isfile(ssl_certfile):
+        raise FileNotFoundError(f"SSL certificate file not found: {ssl_certfile}")
+    if not os.path.isfile(ssl_keyfile):
+        raise FileNotFoundError(f"SSL key file not found: {ssl_keyfile}")
+    ssl_ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+    ssl_ctx.load_cert_chain(ssl_certfile, ssl_keyfile)
+    logging.info("SSL enabled")
+    return ssl_ctx
+
+
+def _install_stop_handlers(stop):
+    """Ask for a graceful stop on SIGINT/SIGTERM, falling back to SystemExit.
+
+    ``loop.add_signal_handler`` runs the callback *on* the loop, so the drain
+    below is an ordinary awaited shutdown rather than something racing an
+    interpreter teardown. It is POSIX-and-main-thread only, hence the fallback
+    to the old ``signal.signal`` behaviour everywhere else -- Windows, and any
+    caller running the server from a worker thread.
+
+    Off the main thread neither API is available: ``signal.signal`` is itself
+    main-thread-only and raises ``ValueError``. Nothing here can install a
+    handler in that case -- CPython only delivers signals to the main thread --
+    so the remaining job is to say so. SIGTERM keeps its default disposition,
+    which ends the process without unwinding, so the ``atexit`` drain never runs
+    and whatever the storage worker still had queued is lost. A caller that
+    embeds the server in a thread has to install ``_exit_cleanly`` (or its own
+    handler) from the main thread *before* starting that thread.
+    """
+    loop = asyncio.get_running_loop()
+    for signame in ("SIGINT", "SIGTERM"):
+        sig = getattr(signal, signame, None)
+        if sig is None:
+            continue
+        try:
+            loop.add_signal_handler(sig, stop.set)
+            continue
+        except (NotImplementedError, RuntimeError, ValueError):
+            pass
+        if sig != getattr(signal, "SIGTERM", None):
+            continue
+        try:
+            signal.signal(sig, _exit_cleanly)
+        except ValueError:
+            logging.warning(
+                "Could not install a SIGTERM handler: the server is not running "
+                "on the main thread. SIGTERM will terminate the process without "
+                "saving queued environment writes. Install a handler from the "
+                "main thread before starting the server thread, or stop the "
+                "server from the main thread instead of signalling it."
+            )
+
+
+async def _serve(
+    port,
+    hostname,
+    base_url,
+    env_path,
+    readonly,
+    print_func,
+    user_credential,
+    use_frontend_client_polling,
+    bind_local,
+    eager_data_loading,
+    ssl_ctx,
+    save_interval,
+    save_threshold,
+    internal_port=None,
+    internal_ssl_ctx=None,
+    env_idle_seconds=DEFAULT_ENV_IDLE_SECONDS,
+):
+    """Build the server on a running loop, then serve until asked to stop.
+
+    Everything here used to run before ``IOLoop.current().start()``, so the
+    autosave timer and the storage executor were attached to a loop that
+    tornado conjured out of the current asyncio policy. Constructing them
+    inside ``asyncio.run`` means there is exactly one loop, it is already
+    running, and it is closed on the way out.
+    """
     app = Application(
         port=port,
         base_url=base_url,
@@ -100,19 +236,10 @@ def start_server(
         eager_data_loading=eager_data_loading,
         save_interval=save_interval,
         save_threshold=save_threshold,
+        env_idle_seconds=env_idle_seconds,
     )
     bind_addr = "127.0.0.1" if bind_local else None
     family = socket.AF_INET if bind_local else socket.AF_UNSPEC
-
-    ssl_ctx = None
-    if ssl_certfile and ssl_keyfile:
-        if not os.path.isfile(ssl_certfile):
-            raise FileNotFoundError(f"SSL certificate file not found: {ssl_certfile}")
-        if not os.path.isfile(ssl_keyfile):
-            raise FileNotFoundError(f"SSL key file not found: {ssl_keyfile}")
-        ssl_ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
-        ssl_ctx.load_cert_chain(ssl_certfile, ssl_keyfile)
-        logging.info("SSL enabled")
 
     server = tornado.httpserver.HTTPServer(
         app, max_buffer_size=1024**3, ssl_options=ssl_ctx
@@ -131,13 +258,32 @@ def start_server(
     app.port = port
     server.add_sockets(sockets)
 
+    internal_server = None
+    if internal_port is not None:
+        internal_server = tornado.httpserver.HTTPServer(
+            app.internal_application(), ssl_options=internal_ssl_ctx
+        )
+        internal_server.add_sockets(
+            tornado.netutil.bind_sockets(
+                internal_port, address=bind_addr, family=family
+            )
+        )
+        logging.info(f"Internal endpoints on port {internal_port}")
+
     logging.info("Application Started")
     logging.info(f"Working directory: {os.path.abspath(env_path)}")
 
+    # Still registered: the graceful path below covers a signal or a normal
+    # exit, this covers the ones that never unwind through it. The drain is
+    # idempotent, so running twice costs nothing.
     atexit.register(app.shutdown_storage)
-    signal.signal(signal.SIGTERM, _exit_cleanly)
 
-    app.server_state.start_autosave()
+    stop = asyncio.Event()
+    _install_stop_handlers(stop)
+
+    app.start_autosave()
+    app.start_env_eviction()
+    app.start_ownership_monitor()
 
     if "HOSTNAME" in os.environ and hostname == DEFAULT_HOSTNAME:
         hostname = os.environ["HOSTNAME"]
@@ -149,9 +295,27 @@ def start_server(
     else:
         print_func(port)
 
-    ioloop.IOLoop.current().start()
-    app.subs = []
-    app.sources = []
+    try:
+        await stop.wait()
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        pass
+    finally:
+        logging.info("Shutting down")
+        server.stop()
+        if internal_server is not None:
+            internal_server.stop()
+        app.drain_sockets()
+        # Through the state that owns them: rebinding ``app.subs`` left both
+        # the live sockets and the dictionaries the handlers share untouched.
+        app.server_state.close_connections()
+        # Blocking, but nothing is being served by now: the listening sockets
+        # are closed and this is the last thing the loop does.
+        app.shutdown_storage()
+        # The drain has happened, so the interpreter-exit copy has nothing left
+        # to do; leaving it registered would pin this Application and its state
+        # in memory until the process ends, and add one more callback per
+        # ``serve`` call in a process that serves more than once (the tests do).
+        atexit.unregister(app.shutdown_storage)
 
 
 def main(print_func=None):
@@ -166,6 +330,29 @@ def main(print_func=None):
         type=valid_port,
         default=DEFAULT_PORT,
         help="port to run the server on.",
+    )
+    parser.add_argument(
+        "-internal_port",
+        metavar="internal_port",
+        type=valid_port,
+        default=None,
+        help="port for the endpoints a gateway calls, which only answer signed "
+        "requests. They are not served at all when this is unset.",
+    )
+    parser.add_argument(
+        "-internal_ssl_certfile",
+        metavar="internal_ssl_certfile",
+        type=str,
+        default=None,
+        help="certificate the internal port is served with. Required with "
+        "-internal_port.",
+    )
+    parser.add_argument(
+        "-internal_ssl_keyfile",
+        metavar="internal_ssl_keyfile",
+        type=str,
+        default=None,
+        help="private key for -internal_ssl_certfile.",
     )
     parser.add_argument(
         "-hostname",
@@ -246,6 +433,17 @@ def main(print_func=None):
         "so a busy one is not left unsaved for a whole interval. 0 disables.",
     )
     parser.add_argument(
+        "-env_idle_seconds",
+        metavar="env_idle_seconds",
+        type=int,
+        default=DEFAULT_ENV_IDLE_SECONDS,
+        help="Drop a saved environment from memory once nothing has touched "
+        "it for this many seconds; it is read back from disk on next use. "
+        "Bounds the memory a long-running server holds. 0 (default) keeps "
+        "every environment loaded; otherwise at least %d. Has no effect "
+        "without an env_path." % MIN_ENV_IDLE_SECONDS,
+    )
+    parser.add_argument(
         "-ssl_certfile",
         metavar="ssl_certfile",
         type=str,
@@ -272,6 +470,12 @@ def main(print_func=None):
 
     if bool(FLAGS.ssl_certfile) != bool(FLAGS.ssl_keyfile):
         parser.error("-ssl_certfile and -ssl_keyfile must be provided together.")
+    if FLAGS.internal_port is not None and not (
+        FLAGS.internal_ssl_certfile and FLAGS.internal_ssl_keyfile
+    ):
+        parser.error(
+            "-internal_port needs -internal_ssl_certfile and -internal_ssl_keyfile."
+        )
 
     try:
         logging_level = int(FLAGS.logging_level)
@@ -339,6 +543,12 @@ def main(print_func=None):
     else:
         user_credential = None
 
+    if FLAGS.env_idle_seconds < 0 or 0 < FLAGS.env_idle_seconds < MIN_ENV_IDLE_SECONDS:
+        parser.error(
+            "-env_idle_seconds must be 0 (off) or at least %d seconds"
+            % MIN_ENV_IDLE_SECONDS
+        )
+
     start_server(
         port=FLAGS.port,
         hostname=FLAGS.hostname,
@@ -354,6 +564,10 @@ def main(print_func=None):
         ssl_keyfile=FLAGS.ssl_keyfile,
         save_interval=FLAGS.save_interval,
         save_threshold=FLAGS.save_threshold,
+        env_idle_seconds=FLAGS.env_idle_seconds,
+        internal_port=FLAGS.internal_port,
+        internal_ssl_certfile=FLAGS.internal_ssl_certfile,
+        internal_ssl_keyfile=FLAGS.internal_ssl_keyfile,
     )
 
 

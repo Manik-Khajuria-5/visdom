@@ -13,12 +13,13 @@ necessary, but defers underlying manipulations of the server's data to
 the data_model itself.
 """
 
-import copy
+import asyncio
 import getpass
 import hmac
 import json
 import jsonpatch
 import logging
+import math
 import os
 import uuid
 from collections import OrderedDict
@@ -27,6 +28,7 @@ from collections.abc import Mapping, Sequence
 
 import tornado.escape
 from visdom.utils.shared_utils import (
+    copy_json_data,
     get_rand_id,
     _coerce_image_slider_index,
     _is_missing_value,
@@ -35,13 +37,21 @@ from visdom.utils.shared_utils import (
 from visdom.utils.server_utils import (
     check_auth,
     check_readonly,
+    create_args_for_append,
+    delete_env_off_loop,
     ensure_env_loaded,
+    ensure_env_present,
+    hold_envs,
     check_readonly_message,
     reject_readonly,
     extract_eid,
+    run_on_storage_executor,
+    save_env_off_loop,
+    save_envs_off_loop,
+    snapshot_env,
+    warm_env,
     window,
     register_window,
-    gather_envs,
     broadcast_envs,
     broadcast_tags,
     escape_eid,
@@ -49,14 +59,13 @@ from visdom.utils.server_utils import (
     load_env,
     broadcast,
     update_window,
-    hash_password,
-    stringify,
-    push_deleted,
-    clear_deleted,
-    delete_env_off_loop,
+    hash_password_off_loop,
+    push_deleted_many_off_loop,
+    forget_closed_panes,
     notify,
     LazyEnvData,
 )
+from visdom.server import internal, metrics
 from visdom.server.handlers.base_handlers import BaseHandler
 from visdom.experiments import (
     DEFAULT_SORT_FIELD,
@@ -118,18 +127,256 @@ class ExistsHandler(BaseHandler):
 
 
 class UpdateHandler(BaseHandler):
+    #: Trace types whose append is a plain push onto the end of each axis.
+    #: ``heatmap`` is not one of them: its own branch rewrites ``z`` and the
+    #: axis labels rather than extending a series.
+    APPENDABLE_TRACE_TYPES = frozenset(("scatter", "scatter3d", "scattergl", "custom"))
+
+    #: Marker properties ``update`` appends to, rather than replaces. Shared
+    #: with ``appendable`` so the question it asks about them cannot drift from
+    #: what the append actually does.
+    APPENDABLE_MARKER_PROPS = ("color",)
+
+    @staticmethod
+    def resolve_trace_idxs(pdata, name):
+        """Which traces of ``pdata`` an update naming ``name`` applies to.
+
+        An unnamed update applies to every trace in order, a named one to the
+        traces carrying that name. O(traces) either way, so the append fast
+        path can ask the question before anything has been mutated.
+        """
+        if name is None:
+            return list(range(len(pdata)))
+        return [i for i in range(len(pdata)) if pdata[i]["name"] == name]
+
+    @staticmethod
+    def window_args_are_noops(p, args):
+        """Whether ``update_window`` would leave the pane exactly as it is.
+
+        It writes every non-``None`` ``opts`` entry onto the pane and every
+        non-``None`` ``layout`` entry into the pane's layout, and ``legend``
+        renames traces on top of that. A value already equal to what the pane
+        holds writes the same bytes back, so it produces no patch operation --
+        which is the case every append after the first one hits, because the
+        client resends the same ``opts`` each time. ``legend`` has to clear
+        both halves of what it does, so it is asked about separately.
+        """
+        content = p.get("content")
+        if isinstance(content, dict) and isinstance(content.get("layout"), dict):
+            current = content["layout"]
+            for key, val in (args.get("layout") or {}).items():
+                if val is not None and current.get(key) != val:
+                    return False
+        for key, val in (args.get("opts") or {}).items():
+            if val is None:
+                continue
+            if key == "caption":
+                if not isinstance(content, dict) or content.get("caption") != val:
+                    return False
+                continue
+            if p.get(key) != val:
+                return False
+            if key == "legend" and not UpdateHandler.legend_renames_nothing(p, args):
+                return False
+        return True
+
+    @staticmethod
+    def legend_renames_nothing(p, args):
+        """Whether ``update_window``'s ``legend`` pass leaves every name as it is.
+
+        A legend equal to the one already on the pane still has to be walked
+        against the traces: the two are written at different times -- the opts
+        loop stores ``legend`` on the pane, the pass below copies its entries
+        onto ``name`` -- so a pane can carry the legend while a trace added
+        since does not carry its name. Only when the pass would write back the
+        names already there is the append still a pure append.
+
+        Mirrors ``update_window`` exactly, including the named form's "rename
+        the traces called ``name``", so the answer cannot drift from what the
+        rename actually does.
+        """
+        content = p.get("content")
+        if p.get("type") != "plot" or not isinstance(content, dict):
+            return True
+        pdata = content.get("data")
+        if not isinstance(pdata, list):
+            return True
+        legend = args["opts"]["legend"]
+        name = args.get("name")
+        if name is not None:
+            if not legend:
+                return True
+            return all(
+                d.get("name") == legend[0] for d in pdata if d.get("name") == name
+            )
+        return all(
+            d.get("name") == legend[i] for i, d in enumerate(pdata) if i < len(legend)
+        )
+
+    @staticmethod
+    def appendable(p, args):
+        """Whether ``args`` appends to ``p`` in a way whose patch is predictable.
+
+        True only for a pure append: new points pushed onto the end of traces
+        that already exist, with nothing else about the pane changing. Every
+        check is O(traces), never O(points), so asking costs nothing against
+        the deepcopy and the diff it saves.
+
+        An update that also changes an opt, a layout entry or a trace name
+        takes the general path below. The first append after a plot is created
+        is one of those -- the client's ``opts`` carry keys the fresh pane does
+        not have yet -- and every append after it is not, which is the case
+        that matters for a plot being appended to in a loop.
+        """
+        if not args.get("append") or args.get("delete"):
+            return False
+        new_data = args.get("data")
+        if not isinstance(new_data, list) or not new_data:
+            return False
+        content = p.get("content")
+        if p.get("type") != "plot" or not isinstance(content, dict):
+            return False
+        pdata = content.get("data")
+        if not isinstance(pdata, list) or not pdata:
+            return False
+        if not UpdateHandler.window_args_are_noops(p, args):
+            return False
+        name = args.get("name")
+        if name is not None and len(new_data) != 1:
+            # ``update`` answers this with a 400; leave the rejecting to it.
+            return False
+        idxs = UpdateHandler.resolve_trace_idxs(pdata, name)
+        if not idxs:
+            # Nothing matched, so ``update`` injects a new trace rather than
+            # appending to an existing one.
+            return False
+        # ``update`` walks ``zip(idxs, new_data)``, so only these traces are
+        # actually touched.
+        for i, new_trace in zip(idxs, new_data):
+            target = pdata[i]
+            if not isinstance(target, dict) or not isinstance(new_trace, dict):
+                return False
+            if target.get("type") not in UpdateHandler.APPENDABLE_TRACE_TYPES:
+                return False
+            if not UpdateHandler.marker_is_appendable(target, new_trace):
+                return False
+        return True
+
+    @staticmethod
+    def marker_is_appendable(target, new_trace):
+        """Whether appending ``new_trace``'s marker only extends what is there.
+
+        ``update`` creates ``target["marker"]`` and the property list inside it
+        when they are missing, and those are structural changes an index-form
+        ``add`` cannot describe: the client's copy has no ``marker`` object, so
+        ``add /content/data/0/marker/color/0`` has nothing to land on and the
+        whole patch fails to apply. The diffed path did not have this problem,
+        because ``make_patch`` emits the parent ``add`` carrying the container.
+
+        So an append that has to create one takes the general path, exactly as
+        the first append after a plot is created does. The one after it, with
+        the container now in place, is a plain extend and takes the fast path.
+        """
+        if "marker" not in new_trace:
+            return True
+        new_marker = new_trace["marker"]
+        target_marker = target.get("marker")
+        if not isinstance(new_marker, dict) or not isinstance(target_marker, dict):
+            return False
+        return all(
+            prop in target_marker
+            for prop in UpdateHandler.APPENDABLE_MARKER_PROPS
+            if prop in new_marker
+        )
+
+    @staticmethod
+    def bump_version(p):
+        """Advance the pane's broadcast sequence number and return the new value.
+
+        The frontend applies an incremental patch only when the message carries
+        exactly ``pane.version + 1`` (``updateWindow`` in ``js/main.js``); any
+        other value makes it discard the patch and re-request the whole
+        environment. Every path that broadcasts a ``window_update`` therefore has
+        to move this counter.
+
+        It lives here rather than in ``update_window()`` because
+        ``UpdateHandler.update()`` returns before that helper for text,
+        image_history, plot_history and table panes, and the embeddings route
+        never calls it at all. Those types stayed pinned at version 1 while the
+        server kept broadcasting updates, so the client's check could never pass
+        and every update cost a full environment reload.
+
+        Reads through ``get`` rather than ``+= 1`` so that an environment
+        persisted before panes carried a version still updates instead of raising
+        ``KeyError`` out of a request.
+        """
+        p["version"] = p.get("version", 1) + 1
+        return p["version"]
+
     @staticmethod
     def update_packet(
         p, args, max_text_lines, max_old_content, max_image_history, max_plot_history
     ):
+        # A pure append's patch is known before the append happens: it adds the
+        # new points at the end of the traces they belong to. Building it
+        # directly skips both the deepcopy of the pane and the diff of the two
+        # copies, which are the two costs in #1805 that grow with the data
+        # already plotted. Everything else keeps the general path below.
+        if UpdateHandler.appendable(p, args):
+            ops = []
+            p = UpdateHandler.update(
+                p,
+                args,
+                max_text_lines,
+                max_old_content,
+                max_image_history,
+                max_plot_history,
+                record_ops=ops,
+            )
+            # An append whose axis lists are empty, or hold nothing but missing
+            # values, appends no points: ``update`` skips the trace and records
+            # no op. Nothing about the pane changed, so there is no revision to
+            # announce -- bumping the version and rerolling ``contentID`` for
+            # one makes the frontend redraw a pane it already has, and marks the
+            # environment dirty for a write that would save nothing. The diffed
+            # path below says nothing at all for an update it applied nothing
+            # of; this one has to agree, or ``vis.line(X=[], Y=[],
+            # update="append")`` in a loop repaints on every empty batch.
+            if not ops:
+                return p, []
+            # ``update_window`` does not advance the version; ``update_packet``
+            # does it once per accepted update, so the fast path has to as well
+            # -- and the patch has to carry the new value, or the frontend
+            # discards it and reloads the whole environment (``bump_version``).
+            # ``bump_version`` creates the field on a pane persisted before
+            # panes carried one, and JSON Patch ``replace`` requires the path to
+            # already exist on the client's copy -- so that pane needs the
+            # ``add`` the diffed path would have emitted, or its first append
+            # arrives as a patch that cannot be applied.
+            version_existed = "version" in p
+            version = UpdateHandler.bump_version(p)
+            p["contentID"] = get_rand_id()
+            ops.append({"op": "replace", "path": "/contentID", "value": p["contentID"]})
+            ops.append(
+                {
+                    "op": "replace" if version_existed else "add",
+                    "path": "/version",
+                    "value": version,
+                }
+            )
+            return p, ops
+
         # Shallow copy the packet to dynamically capture changes to top-level keys.
         old_p = p.copy()
 
-        # Deepcopy only the nested structures known to be mutated in-place.
+        # Deep-copy only the nested structures known to be mutated in-place,
+        # and as JSON rather than as arbitrary objects: a pane's content is
+        # what the client posted, so there is nothing in it for
+        # ``copy.deepcopy``'s generality to protect.
         if "content" in p:
-            old_p["content"] = copy.deepcopy(p["content"])
+            old_p["content"] = copy_json_data(p["content"])
         if "old_content" in p:
-            old_p["old_content"] = copy.deepcopy(p["old_content"])
+            old_p["old_content"] = copy_json_data(p["old_content"])
 
         p = UpdateHandler.update(
             p,
@@ -139,6 +386,21 @@ class UpdateHandler(BaseHandler):
             max_image_history,
             max_plot_history,
         )
+        # ``update()`` hands the pane straight back when it turns an update
+        # down: a ``/update`` aimed at a table, an image slider move on a pane
+        # holding no frames, a heatmap append whose shape does not line up with
+        # the plot it is aimed at. ``old_p`` deep-copied everything ``update()``
+        # mutates in place, so an unchanged pane here means nothing was applied.
+        # A rejected update has no revision to announce: bumping for one spends
+        # a version on a patch that carries no change and rerolls ``contentID``
+        # to make the frontend redraw the pane it already has. Leave both alone
+        # and hand back an empty patch, which ``wrap_func`` declines to send.
+        if p == old_p:
+            return p, []
+
+        # Bumped before the patch is computed so the diff carries the new
+        # version to the client, keeping its copy in step for the next update.
+        UpdateHandler.bump_version(p)
         p["contentID"] = get_rand_id()
 
         patch = jsonpatch.make_patch(old_p, p)
@@ -146,21 +408,28 @@ class UpdateHandler(BaseHandler):
 
     @staticmethod
     def update_embeddings_packet(p, args, max_old_content):
-        update_type = args["data"]["update_type"]
+        data = args.get("data")
+        if not isinstance(data, dict):
+            raise tornado.web.HTTPError(
+                400, reason="embeddings update data must be an object"
+            )
+        update_type = data["update_type"]
         content_id = get_rand_id()
         if update_type == "EntitySelected":
-            selected = args["data"]["selected"]
+            selected = data["selected"]
             p["content"]["selected"] = selected
             p["contentID"] = content_id
+            version = UpdateHandler.bump_version(p)
             # `selected` may not exist yet on the first selection, so use "add"
             # (which also overwrites when the key is already present).
             return [
                 {"op": "add", "path": "/content/selected", "value": selected},
                 {"op": "replace", "path": "/contentID", "value": content_id},
+                {"op": "replace", "path": "/version", "value": version},
             ]
         if update_type == "RegionSelected":
             old_data = p["content"]["data"]
-            new_data = args["data"]["points"]
+            new_data = data["points"]
             p["old_content"].append(old_data)
             # Cap retained history to prevent unbounded in-memory growth (#1320).
             if len(p["old_content"]) > max_old_content:
@@ -169,18 +438,55 @@ class UpdateHandler(BaseHandler):
             p["content"]["has_previous"] = True
             p["content"]["selected"] = None
             p["contentID"] = content_id
+            version = UpdateHandler.bump_version(p)
             return [
                 {"op": "replace", "path": "/content/data", "value": new_data},
                 {"op": "add", "path": "/content/has_previous", "value": True},
                 {"op": "add", "path": "/content/selected", "value": None},
                 {"op": "replace", "path": "/contentID", "value": content_id},
+                {"op": "replace", "path": "/version", "value": version},
             ]
+        # An unrecognised update_type changed nothing, so there is no version to
+        # announce and no patch to send.
         return []
 
     @staticmethod
     def update(
-        p, args, max_text_lines, max_old_content, max_image_history, max_plot_history
+        p,
+        args,
+        max_text_lines,
+        max_old_content,
+        max_image_history,
+        max_plot_history,
+        *,
+        record_ops=None,
     ):
+        """Apply ``args`` to pane ``p`` in place.
+
+        ``record_ops``, when given a list, collects the JSON Patch operations
+        describing an append as it is performed -- see ``appendable``, which is
+        what decides whether the caller may ask for them.
+        """
+        if not args.get("data") and not args.get("delete") and args.get("name") is None:
+            # opts/layout-only update (e.g. update_window_opts): works for
+            # any pane type. A delete/named update also carries no data but
+            # is a content change, so it must reach the branches below.
+            return update_window(p, args)
+        # A delete/named update with no data, or an empty data list -- the
+        # opts-only case already returned above. These types have no
+        # delete/name semantics and would otherwise crash indexing
+        # args["data"], or (embeddings) silently empty every point instead
+        # of being rejected.
+        if not args.get("data") and p["type"] in (
+            "text",
+            "image_history",
+            "plot_history",
+            "embeddings",
+        ):
+            raise tornado.web.HTTPError(
+                400,
+                reason="{} panes do not support delete/name updates".format(p["type"]),
+            )
         # Update text in window, separated by a line break
         if p["type"] == "text":
             p["content"] += "<br>" + args["data"][0]["content"]
@@ -241,14 +547,11 @@ class UpdateHandler(BaseHandler):
             return p  # we only updated the opts or layout
         append = args.get("append")
 
-        idxs = list(range(len(pdata)))
-
-        if name is not None:
-            if not delete and len(new_data) != 1:
-                raise tornado.web.HTTPError(
-                    400, reason="a named trace update takes exactly one data entry"
-                )
-            idxs = [i for i in idxs if pdata[i]["name"] == name]
+        if name is not None and not delete and len(new_data) != 1:
+            raise tornado.web.HTTPError(
+                400, reason="a named trace update takes exactly one data entry"
+            )
+        idxs = UpdateHandler.resolve_trace_idxs(pdata, name)
 
         # Delete a trace
         if delete:
@@ -366,9 +669,26 @@ class UpdateHandler(BaseHandler):
             if pdata[idx]["type"] == "scatter3d":
                 axes.append("z")
             for axis in axes:
-                pdata[idx][axis] = (
-                    (pdata[idx][axis] + new_trace[axis]) if append else new_trace[axis]
-                )
+                if not append:
+                    pdata[idx][axis] = new_trace[axis]
+                    continue
+                series = pdata[idx][axis]
+                if record_ops is not None:
+                    path = "/content/data/%d/%s" % (idx, axis)
+                    for at, value in enumerate(new_trace[axis], len(series)):
+                        record_ops.append(
+                            {
+                                "op": "add",
+                                "path": "%s/%d" % (path, at),
+                                "value": value,
+                            }
+                        )
+                # ``series = series + new_trace[axis]`` reallocated the whole
+                # series and copied every existing point on every append, an
+                # O(n^2) of its own on top of the diff #1805 measured. ``+=``
+                # extends a list in place, and still rebinds anything else
+                # exactly as the concatenation did.
+                series += new_trace[axis]
 
             # handle marker properties
             if "marker" not in new_trace:
@@ -376,21 +696,38 @@ class UpdateHandler(BaseHandler):
             if "marker" not in pdata[idx]:
                 pdata[idx]["marker"] = {}
             pdata_marker = pdata[idx]["marker"]
-            for marker_prop in ["color"]:
+            for marker_prop in UpdateHandler.APPENDABLE_MARKER_PROPS:
                 if marker_prop not in new_trace["marker"]:
                     continue
-                if marker_prop not in pdata[idx]["marker"]:
-                    pdata[idx]["marker"][marker_prop] = []
-                pdata_marker[marker_prop] = (
-                    (pdata_marker[marker_prop] + new_trace["marker"][marker_prop])
-                    if append
-                    else new_trace["marker"][marker_prop]
-                )
+                if marker_prop not in pdata_marker:
+                    pdata_marker[marker_prop] = []
+                new_marker = new_trace["marker"][marker_prop]
+                if not append:
+                    pdata_marker[marker_prop] = new_marker
+                    continue
+                series = pdata_marker[marker_prop]
+                if record_ops is not None:
+                    path = "/content/data/%d/marker/%s" % (idx, marker_prop)
+                    for at, value in enumerate(new_marker, len(series)):
+                        record_ops.append(
+                            {
+                                "op": "add",
+                                "path": "%s/%d" % (path, at),
+                                "value": value,
+                            }
+                        )
+                series += new_marker
 
         return p
 
     @staticmethod
-    def broadcast_window_update(handler, args, eid, p, diff_packet):
+    def window_update_message(args, eid, p, diff_packet):
+        """Encode the patch broadcast for ``p``, ready to put on the wire.
+
+        Split out from ``broadcast_window_update`` so a caller that has to know
+        how large the patch is can measure the string it is about to send
+        instead of serialising the pane a second time to estimate it.
+        """
         broadcast_packet = {
             "command": "window_update",
             "win": args["win"],
@@ -398,7 +735,56 @@ class UpdateHandler(BaseHandler):
             "content": diff_packet,
             "version": p.get("version", 1),
         }
-        broadcast(handler, json.dumps(broadcast_packet, cls=NanSafeEncoder), eid)
+        return json.dumps(broadcast_packet, cls=NanSafeEncoder)
+
+    @staticmethod
+    def broadcast_window_update(handler, args, eid, p, diff_packet):
+        broadcast(
+            handler,
+            UpdateHandler.window_update_message(args, eid, p, diff_packet),
+            eid,
+        )
+
+    @staticmethod
+    def pane_min_bytes(p):
+        """A lower bound on the encoded size of ``p``, without encoding it.
+
+        In a ``json.dumps`` array every element costs at least one character
+        and every element after the first also carries a separator. That
+        separator is ``", "`` -- two characters, the default whenever no
+        ``separators`` argument is passed, which is how both broadcast encodes
+        call it -- so a trace array of ``k`` values cannot encode to fewer than
+        ``3k - 2`` characters. That bounds the pane from below in O(traces)
+        where encoding it is O(points). Every element type clears the one-char
+        floor (``null`` is four, ``""`` and ``[]`` are two), and the pane's
+        keys, layout and envelope are ignored, so the bound only ever
+        understates -- which costs an exact comparison that could have been
+        skipped, never a wrong answer.
+
+        The one-character elements an array of small integers is made of --
+        ``[0, 1, 2]`` encodes to ``3k - 2`` characters between the brackets --
+        are where the bound is exactly tight rather than loose. Compact
+        separators would make it an overestimate instead, and an overestimate
+        here is a real bug: it would skip the encode of a pane that was in fact
+        smaller than the patch. ``test_pane_min_bytes_is_tight_for_one_char_values``
+        pins that, so the assumption fails loudly rather than silently.
+
+        A pane with no trace arrays to count -- text, HTML, an image, anything
+        whose ``content`` is not a dict of traces -- bounds to zero, which is
+        the same understatement and simply leaves the comparison exact.
+        """
+        content = p.get("content")
+        traces = content.get("data") if isinstance(content, dict) else None
+        if not isinstance(traces, (list, tuple)):
+            return 0
+        total = 0
+        for trace in traces:
+            if not isinstance(trace, dict):
+                continue
+            for value in trace.values():
+                if isinstance(value, (list, tuple)) and value:
+                    total += 3 * len(value) - 2
+        return total
 
     @staticmethod
     def wrap_func(handler, args):
@@ -410,6 +796,8 @@ class UpdateHandler(BaseHandler):
             raise tornado.web.HTTPError(
                 400, reason="request must include one of: data, layout, or opts"
             )
+        if not isinstance(args.get("layout_create", {}), dict):
+            raise tornado.web.HTTPError(400, reason="layout_create must be an object")
         eid = extract_eid(args)
 
         if eid not in handler.state:
@@ -420,7 +808,7 @@ class UpdateHandler(BaseHandler):
             # that window
             append = args.get("append")
             if append:
-                p = window(args)
+                p = window(create_args_for_append(args))
                 register_window(handler, p, eid)
             else:
                 handler.write("win does not exist")
@@ -438,35 +826,52 @@ class UpdateHandler(BaseHandler):
             handler.write("win is not image_history; was {}".format(p["type"]))
             return
 
-        if not (
+        is_content_update = (
+            args.get("data") or args.get("delete") or args.get("name") is not None
+        )
+        content_data = (
+            p["content"].get("data") if isinstance(p["content"], dict) else None
+        )
+        if is_content_update and not (
             p["type"] == "text"
             or p["type"] == "image_history"
             or p["type"] == "plot_history"
             or p["type"] == "embeddings"
             or p["type"] == "table"
             or (
-                len(p["content"]["data"]) == 0
-                or p["content"]["data"][0]["type"]
-                in ["scatter", "scatter3d", "scattergl", "custom", "heatmap"]
+                isinstance(content_data, list)
+                and (
+                    len(content_data) == 0
+                    or content_data[0]["type"]
+                    in ["scatter", "scatter3d", "scattergl", "custom", "heatmap"]
+                )
             )
         ):
+            handler.set_status(400)
             handler.write(
                 "win is not scatter, heatmap, custom, image_history, plot_history, embeddings, or text; "
                 "was {}".format(
-                    p["content"]["data"][0]["type"]
-                    if len(p["content"]["data"]) > 0
+                    content_data[0]["type"]
+                    if isinstance(content_data, list) and len(content_data) > 0
                     else "empty"
                 )
             )
             return
 
-        if p["type"] == "embeddings":
+        if p["type"] == "embeddings" and args.get("data"):
             diff_packet = UpdateHandler.update_embeddings_packet(
                 p, args, handler.max_old_content
             )
-            UpdateHandler.broadcast_window_update(handler, args, eid, p, diff_packet)
-            handler.mark_dirty(eid)
-            handler.write(p["id"])
+            # An empty patch means the update_type was not recognised and the
+            # pane is unchanged. Broadcasting it anyway would send a version the
+            # client cannot reconcile, costing it a full environment reload for a
+            # no-op.
+            if diff_packet:
+                UpdateHandler.broadcast_window_update(
+                    handler, args, eid, p, diff_packet
+                )
+                handler.mark_dirty(eid)
+            handler.write_text(p["id"])
             return
 
         try:
@@ -484,15 +889,29 @@ class UpdateHandler(BaseHandler):
                 handler.write(str(exc))
                 return
             raise
-        # send the smaller of the patch and the updated pane
-        if len(stringify(p)) <= len(stringify(diff_packet)):
-            broadcast_msg = dict(p)
-            broadcast_msg["eid"] = eid
-            broadcast(handler, json.dumps(broadcast_msg, cls=NanSafeEncoder), eid)
-        else:
-            UpdateHandler.broadcast_window_update(handler, args, eid, p, diff_packet)
-        handler.mark_dirty(eid)
-        handler.write(p["id"])
+        # An empty patch means ``update_packet`` refused the update and left the
+        # pane on the version the browser already holds. A ``window_update``
+        # repeating that version fails the frontend's "exactly one ahead" check
+        # and sends it back for the whole environment, so say nothing at all --
+        # there is no change to save either. The pane id below is still the
+        # ack, as it is for an update that did land.
+        if diff_packet:
+            # Send the smaller of the patch and the updated pane. The pane is
+            # only encoded when it could actually win: pane_min_bytes bounds its
+            # encoded size from below, so a patch already shorter than that
+            # bound cannot be beaten and the encode -- the one whose cost grows
+            # with the data already plotted -- is skipped. Every other update
+            # compares for real.
+            msg = UpdateHandler.window_update_message(args, eid, p, diff_packet)
+            if UpdateHandler.pane_min_bytes(p) < len(msg):
+                broadcast_msg = dict(p)
+                broadcast_msg["eid"] = eid
+                pane_msg = json.dumps(broadcast_msg, cls=NanSafeEncoder)
+                if len(pane_msg) <= len(msg):
+                    msg = pane_msg
+            broadcast(handler, msg, eid)
+            handler.mark_dirty(eid)
+        handler.write_text(p["id"])
 
     @check_auth
     @check_readonly
@@ -509,17 +928,98 @@ class UpdateHandler(BaseHandler):
 
 class CloseHandler(BaseHandler):
     @staticmethod
-    def wrap_func(handler, args):
+    async def wrap_func(handler, args):
+        """Close one pane, or every pane in an env, recording the undo off the loop.
+
+        The panes leave ``state`` here, on the loop, before anything is
+        awaited, so a close is still all-or-nothing as far as any other request
+        can tell -- and a pane that was already gone is still announced, as it
+        always was. Their undo entries then go to the storage worker as one
+        write rather than one per pane: closing an env with many panes used to
+        read and rewrite its undo file once per pane, inline.
+
+        If that write fails the panes go back where they came from: the only
+        copy of a closed pane between the pop and the write is the one this
+        call is holding, so a close that cannot be recorded has to be a close
+        that did not happen rather than one nothing can undo. A close that did
+        not happen also leaves no undo entry, so whatever the write may still
+        manage to record for the panes that came back is taken out again.
+
+        What is announced is decided after that write, against the env as it
+        stands then: the loop kept serving while the undo stack was written, so
+        a pane id this close popped may have been written again in the
+        meantime. Announcing its close would take that new pane off every
+        client while the server still holds it.
+        """
         eid = extract_eid(args)
+        if eid not in handler.state:
+            return
         win = args.get("win")
 
-        keys = list(handler.state[eid]["jsons"].keys()) if win is None else [win]
-        for win in keys:
-            p_data = handler.state[eid]["jsons"].pop(win, None)
+        env = handler.state[eid]
+        keys = list(env["jsons"].keys()) if win is None else [win]
+        closed = []
+        for key in keys:
+            p_data = env["jsons"].pop(key, None)
+            closed.append((key, p_data))
             if p_data is not None:
-                push_deleted(handler.storage, eid, win, p_data)
                 handler.mark_dirty(eid)
-            broadcast(handler, json.dumps({"command": "close", "data": win}), eid)
+
+        panes = [(key, p_data) for key, p_data in closed if p_data is not None]
+        if panes:
+            try:
+                with hold_envs(handler, [eid]):
+                    await push_deleted_many_off_loop(handler, eid, panes)
+            except BaseException:
+                # ``BaseException`` because a cancelled request loses the panes
+                # exactly as a failed write does: the await is where the close
+                # is interrupted either way, and the handler is the only thing
+                # holding them. Nothing is swallowed -- every one is re-raised.
+                #
+                # The panes are already out of ``state``: the only copy of
+                # them left is the one in this frame. Dropping it loses them
+                # for good -- the close is not announced, so clients keep
+                # showing panes the server no longer has, and the next autosave
+                # writes the env without them. They go back instead, and the
+                # env is marked so that save records the env as it still is.
+                #
+                # Only ids that are still missing are restored. A pane written
+                # back under one of them while this write was out is newer than
+                # what the close popped, and overwriting it here would undo a
+                # live window. If the env itself is gone, there is nothing to
+                # restore it into.
+                restored = []
+                if handler.state.get(eid) is env:
+                    for key, p_data in panes:
+                        if env["jsons"].setdefault(key, p_data) is p_data:
+                            restored.append((key, p_data))
+                    handler.mark_dirty(eid)
+                if restored:
+                    # Cancelling the future above does not stop the worker: the
+                    # push can still be queued, or running, and land after this
+                    # -- leaving the pane back in the env and recorded as
+                    # closed both, for an undo to restore over whatever holds
+                    # its id by then. The entries go back out behind the write
+                    # that may yet make them, which the single worker orders
+                    # for us. Only for the panes that actually came back: an id
+                    # taken by a newer window keeps the close that took it,
+                    # because the undo stack is then the one place the pane it
+                    # closed still exists.
+                    forget_closed_panes(handler, eid, restored)
+                raise
+            if handler.state.get(eid) is not env:
+                # A delete_env landed while the undo stack was being written:
+                # the env these panes belonged to is gone, along with the file
+                # just written, so there is nothing left to announce.
+                return
+
+        for key, _p_data in closed:
+            if key in env["jsons"]:
+                # A pane was written back under this id while the undo stack
+                # was: the window there now is a new one, not the one this
+                # close popped, and it is not this close's to announce.
+                continue
+            broadcast(handler, json.dumps({"command": "close", "data": key}), eid)
 
     @check_auth
     @check_readonly
@@ -528,7 +1028,7 @@ class CloseHandler(BaseHandler):
             tornado.escape.to_basestring(self.request.body)
         )
         await ensure_env_loaded(self, extract_eid(args))
-        self.wrap_func(self, args)
+        await self.wrap_func(self, args)
 
 
 class DeleteEnvHandler(BaseHandler):
@@ -536,10 +1036,11 @@ class DeleteEnvHandler(BaseHandler):
     def wrap_func(handler, args):
         """Drop an env, answering with the future for its removal from disk.
 
-        The env leaves memory and the subscribers hear about it here; only the
-        file removal is handed to the storage worker, so callers that need the
-        disk to be settled -- the request handler below, and tests -- await
-        what comes back. ``None`` means there was nothing to delete.
+        The env leaves memory and the subscribers hear about it here; the files
+        it owns -- its undo stack as well as the env itself -- are handed to
+        the storage worker, so callers that need the disk to be settled -- the
+        request handler below, and tests -- await what comes back. ``None``
+        means there was nothing to delete.
         """
         eid = args.get("eid")
         if eid is None:
@@ -548,7 +1049,6 @@ class DeleteEnvHandler(BaseHandler):
         if eid == "main":
             return None
         handler.state.pop(eid, None)
-        clear_deleted(handler.storage, eid)
         removal = delete_env_off_loop(handler, eid)
         broadcast_envs(handler)
         return removal
@@ -580,44 +1080,70 @@ class EnvStateHandler(BaseHandler):
             handler.write(json.dumps(all_eids))
 
     @check_auth
-    def post(self):
+    async def post(self):
         args = tornado.escape.json_decode(
             tornado.escape.to_basestring(self.request.body)
         )
+        eid = args.get("eid")
+        if eid is not None:
+            await ensure_env_loaded(self, escape_eid(str(eid)))
         self.wrap_func(self, args)
 
 
 class ForkEnvHandler(BaseHandler):
     @staticmethod
-    def wrap_func(handler, args):
-        prev_eid = escape_eid(args.get("prev_eid"))
-        eid = escape_eid(args.get("eid"))
+    async def wrap_func(handler, args):
+        if not isinstance(args, Mapping):
+            raise tornado.web.HTTPError(400, reason="request body must be an object")
+        prev_eid = args.get("prev_eid")
+        eid = args.get("eid")
+        if not isinstance(prev_eid, str) or not isinstance(eid, str):
+            raise tornado.web.HTTPError(
+                400, reason="both 'prev_eid' and 'eid' must be strings"
+            )
+        prev_eid = escape_eid(prev_eid)
+        eid = escape_eid(eid)
+        if not eid:
+            raise tornado.web.HTTPError(400, reason="'eid' must not be empty")
+        if not prev_eid:
+            raise tornado.web.HTTPError(400, reason="'prev_eid' must not be empty")
 
         if prev_eid not in handler.state:
             # the eid stays out of the reason: it is echoed on the status line,
             # which is latin-1 only, and eids are free-form unicode.
             raise tornado.web.HTTPError(400, reason="env to be forked doesn't exist")
 
-        # The copy carries the source env's experiment metadata, whose env_id
-        # still names the env it was forked from; retarget it so the fork does
-        # not answer to its parent's id. Reading the copy also materialises it
-        # when the source was still lazy, which is what makes the save below
-        # write the fork out: an unmaterialised LazyEnvData is skipped.
-        handler.state[eid] = retarget_experiment(
-            copy.deepcopy(handler.state[prev_eid]), eid
-        )
-        handler.storage.save_env(eid, handler.state[eid])
+        # the source is read before it is copied: deep-copying a cold
+        # LazyEnvData copied its source's id rather than its data, so the fork
+        # had nothing of its own to write out and went on reading whatever the
+        # env it was forked from held. The copy also carries the source env's
+        # experiment metadata, whose env_id still names the env it was forked
+        # from; retarget it so the fork does not answer to its parent's id.
+        source = await ensure_env_loaded(handler, prev_eid)
+        if source is None:
+            # the source was deleted while it was being read off the worker,
+            # so answer as though it had never been there -- indexing it here
+            # would raise, and forking whatever replaced it is not what was
+            # asked for.
+            raise tornado.web.HTTPError(400, reason="env to be forked doesn't exist")
+        handler.state[eid] = retarget_experiment(snapshot_env(source), eid)
+        await save_env_off_loop(handler, eid)
         broadcast_envs(handler)
 
         handler.write(eid)
 
     @check_auth
     @check_readonly
-    def post(self):
-        args = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
-        self.wrap_func(self, args)
+    async def post(self):
+        try:
+            args = tornado.escape.json_decode(
+                tornado.escape.to_basestring(self.request.body)
+            )
+        except (ValueError, TypeError):
+            raise tornado.web.HTTPError(
+                400, reason="request body must be valid JSON"
+            ) from None
+        await self.wrap_func(self, args)
 
 
 class EnvHandler(BaseHandler):
@@ -631,21 +1157,26 @@ class EnvHandler(BaseHandler):
         )
 
     @check_auth
-    def post(self, args):
+    async def post(self, args):
         msg_args = tornado.escape.json_decode(
             tornado.escape.to_basestring(self.request.body)
         )
         if "sid" in msg_args:
             sid = msg_args["sid"]
             if sid in self.subs:
+                eid = escape_eid(args)
                 try:
+                    with hold_envs(self, [eid]):
+                        undo_count = await warm_env(self, eid)
                     load_env(
                         self.state,
-                        escape_eid(args),
+                        eid,
                         self.subs[sid],
                         self.storage,
+                        undo_count,
+                        warmed=True,
                     )
-                except ValueError as e:
+                except ValueError:
                     notify(
                         self,
                         "Could not load environment: invalid environment JSON format",
@@ -656,6 +1187,9 @@ class EnvHandler(BaseHandler):
         if "eid" in msg_args:
             eid = escape_eid(msg_args["eid"])
             if eid not in self.state:
+                if self.readonly:
+                    reject_readonly(self)
+                    return
                 self.state[eid] = {"jsons": {}, "reload": {}}
                 broadcast_envs(self)
 
@@ -663,7 +1197,8 @@ class EnvHandler(BaseHandler):
 class CompareHandler(BaseHandler):
     @check_auth
     def get(self, eids):
-        for eid in eids.split("+"):
+        for raw_eid in eids.split("+"):
+            eid = escape_eid(raw_eid)
             if eid not in self.state:
                 raise tornado.web.HTTPError(
                     404, reason=f"Environment '{eid}' not found"
@@ -674,22 +1209,52 @@ class CompareHandler(BaseHandler):
         )
 
     @check_auth
-    def post(self, args):
-        body = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
+    async def post(self, args):
+        """Send environment comparison data to a subscriber socket.
+
+        Expects a JSON object with a ``sid`` string identifying the target
+        subscriber session, or null representing an uninitialized client
+        session that is handled as a no-op. Returns HTTP 400 if the request
+        body is not valid JSON, is not an object, or contains an invalid
+        ``sid`` type. When ``sid`` is unknown, the request safely returns
+        HTTP 200 without dispatching comparison data.
+        """
+        try:
+            body = tornado.escape.json_decode(
+                tornado.escape.to_basestring(self.request.body)
+            )
+        except ValueError:
+            raise tornado.web.HTTPError(400, reason="request body must be valid JSON")
+
+        if not isinstance(body, Mapping):
+            raise tornado.web.HTTPError(400, reason="request body must be an object")
+
+        if "sid" not in body:
+            raise tornado.web.HTTPError(400, reason="missing required field: 'sid'")
+
         sid = body["sid"]
+        if sid is not None and (not isinstance(sid, str) or not sid.strip()):
+            raise tornado.web.HTTPError(400, reason="invalid required field: 'sid'")
+
         show_all = body.get("show_all", False)
-        if sid in self.subs:
+        if sid and sid in self.subs:
+            eids = [escape_eid(eid) for eid in args.split("+")]
             try:
-                compare_envs(
-                    self.state,
-                    args.split("+"),
-                    self.subs[sid],
-                    self.storage,
-                    show_all=show_all,
-                )
-            except ValueError as e:
+                # comparison reads every named env in full, and reads it from
+                # state -- so each one is brought into memory here, where the
+                # read costs a worker thread rather than the loop.
+                with hold_envs(self, eids):
+                    for eid in eids:
+                        await ensure_env_present(self, eid)
+                    compare_envs(
+                        self.state,
+                        eids,
+                        self.subs[sid],
+                        self.storage,
+                        show_all=show_all,
+                        warmed=True,
+                    )
+            except ValueError:
                 notify(
                     self,
                     "Could not compare environments: invalid environment JSON format",
@@ -699,22 +1264,53 @@ class CompareHandler(BaseHandler):
                 return
 
 
+def _decode_json_body(body):
+    """Return a request body decoded into a dict of arguments.
+
+    Shared by handlers whose bodies are JSON objects, so an empty body is read
+    as an empty object and each handler decides on its own whether the arguments
+    it needs are missing. Anything else that is not a JSON object is the caller's
+    error: without this check, malformed JSON or a bare list would surface as an
+    unhandled exception and a 500 rather than a 400 naming what was wrong with
+    the request.
+    """
+    try:
+        text = tornado.escape.to_basestring(body).strip()
+        if not text:
+            return {}
+        args = tornado.escape.json_decode(text)
+    except ValueError as error:
+        raise tornado.web.HTTPError(
+            400, reason="request body must be valid JSON"
+        ) from error
+    if not isinstance(args, Mapping):
+        raise tornado.web.HTTPError(400, reason="request body must be an object")
+    return args
+
+
 class SaveHandler(BaseHandler):
     @staticmethod
-    def wrap_func(handler, args):
+    async def wrap_func(handler, args):
+        """Validate payload parameters, filter invalid env IDs, and persist valid environments."""
+        if "data" not in args:
+            raise tornado.web.HTTPError(400, reason="missing required field: 'data'")
         envs = args["data"]
-        envs = [escape_eid(eid) for eid in envs]
+        if not isinstance(envs, Sequence) or isinstance(envs, (str, bytes)):
+            raise tornado.web.HTTPError(
+                400, reason="'data' must be a list of environment ids"
+            )
+        valid_envs = [
+            escape_eid(eid) for eid in envs if isinstance(eid, str) and eid.strip()
+        ]
         # this drops invalid env ids
-        ret = handler.storage.save_envs(handler.state, envs)
+        ret = await save_envs_off_loop(handler, valid_envs)
         handler.write(json.dumps(ret))
 
     @check_auth
     @check_readonly
-    def post(self):
-        args = tornado.escape.json_decode(
-            tornado.escape.to_basestring(self.request.body)
-        )
-        self.wrap_func(self, args)
+    async def post(self):
+        """Decode JSON request body and save environments."""
+        await self.wrap_func(self, _decode_json_body(self.request.body))
 
 
 class DataHandler(BaseHandler):
@@ -743,6 +1339,14 @@ class DataHandler(BaseHandler):
             broadcast_envs(handler)
         else:
             # Dump data to client
+            if eid not in handler.state:
+                if "win" in args and args["win"] is None:
+                    handler.write(json.dumps({}, cls=NanSafeEncoder))
+                    return
+                raise tornado.web.HTTPError(
+                    404, reason=f"environment '{eid}' not found"
+                )
+
             if "win" in args and args["win"] is None:
                 handler.write(
                     json.dumps(handler.state[eid]["jsons"], cls=NanSafeEncoder)
@@ -789,21 +1393,21 @@ class IndexHandler(BaseHandler):
                 wrap_socket=self.wrap_socket,
             )
         elif self.login_enabled:
-            items = gather_envs(self.state, self.storage)
+            # No env listing is passed: ``login.html`` has never rendered one,
+            # and building it here read the environment directory on the loop
+            # for every unauthenticated request that reached the server.
             self.render(
                 "login.html",
                 user=getpass.getuser(),
-                items=items,
-                active_item="",
                 base_url=self.base_url,
             )
 
-    def post(self, arg, **kwargs):
+    async def post(self, arg, **kwargs):
         json_obj = tornado.escape.json_decode(self.request.body)
         username = json_obj["username"]
         stored = self.user_credential["password"]
         salt = stored.split("$")[0]
-        password = hash_password(json_obj["password"], salt=salt)
+        password = await hash_password_off_loop(json_obj["password"], salt)
 
         # Constant-time comparison: `==` on the derived key returns as soon as
         # two characters differ, so response timing tells an attacker how much
@@ -847,7 +1451,7 @@ class ErrorHandler(BaseHandler):
 class UploadEnvHandler(BaseHandler):
     @check_auth
     @check_readonly_message("Uploads are disabled while the server is in readonly mode")
-    def post(self):
+    async def post(self):
         # 100mb file size limit
         MAX_SIZE = 100 * 1024 * 1024
 
@@ -891,7 +1495,7 @@ class UploadEnvHandler(BaseHandler):
 
         self.state[new_eid] = {"jsons": data["jsons"], "reload": data["reload"]}
 
-        self.storage.save_env(new_eid, self.state[new_eid])
+        await save_env_off_loop(self, new_eid)
 
         broadcast_envs(self)
 
@@ -904,26 +1508,113 @@ class UploadEnvHandler(BaseHandler):
         )
 
 
-def _decode_json_body(body):
-    """Return a request body decoded into a dict of arguments.
+# ---- Experiment metadata, written on the loop and persisted off it ---- #
 
-    Shared by the ``/experiments/*`` endpoints, whose bodies are all optional
-    JSON objects, so an empty body is read as an empty object and each handler
-    decides on its own whether the arguments it needs are missing. Anything else
-    that is not a JSON object is the caller's error: without this check,
-    malformed JSON or a bare list would surface as an unhandled exception and a
-    500 rather than a 400 naming what was wrong with the request.
+
+def _no_write(eid, env):
+    """``ExperimentStore`` persist hook that writes nothing.
+
+    Handed to a store whose caller does the writing itself, so the change lands
+    on the env here and the file write happens where the caller puts it.
     """
-    try:
-        text = tornado.escape.to_basestring(body).strip()
-        if not text:
-            return {}
-        args = tornado.escape.json_decode(text)
-    except ValueError:
-        raise tornado.web.HTTPError(400, reason="request body must be valid JSON")
-    if not isinstance(args, Mapping):
-        raise tornado.web.HTTPError(400, reason="request body must be an object")
-    return args
+
+
+async def _write_experiment_metadata(handler, eid, mutate):
+    """Apply one metadata change to ``eid``'s env; return it and whether it is new.
+
+    Both trips to disk stay off the loop -- the env is read through
+    ``ensure_env_present`` and written through ``save_env_off_loop`` -- but the
+    change itself is applied here, to the very object the server is serving.
+
+    Applying it on the worker instead means reading the env from its file,
+    editing that copy, and writing the whole file back, while the loop goes on
+    editing the env it holds for the entire time the worker takes. Nothing
+    reconciles the two: whichever writes the file last wins it outright, and
+    everything the other one changed is gone. That is a window added while an
+    experiment was being logged, or a tag set while a metric was, and no error
+    is raised for either -- the losing request has already answered 200. The
+    env is the unit that is written, so it is the unit that is lost.
+
+    Applied here, every writer of an environment is back to being serialised by
+    the loop, and the snapshots they produce reach the single-threaded storage
+    worker in the order the loop made them. ``mutate`` runs before the env is
+    filed under ``state`` and before anything is queued, so a change the store
+    rejects leaves behind neither a new environment nor a write.
+    """
+    is_new_env = eid not in handler.state
+    await ensure_env_present(handler, eid)
+    env = handler.state.get(eid)
+    if env is None:
+        env = {"jsons": {}, "reload": {}}
+
+    # the env is handed over directly rather than through ``state.get``: it has
+    # just been materialised, and a store that went looking for it again would
+    # read the file for an env that has none -- on the loop.
+    experiment = mutate(
+        ExperimentStore(
+            handler.storage,
+            env_provider=lambda _eid, _env=env: _env,
+            persist=_no_write,
+        )
+    )
+    if experiment is None:
+        return None, is_new_env
+
+    if eid not in handler.state:
+        handler.state[eid] = env
+    await save_env_off_loop(handler, eid)
+    return experiment, is_new_env
+
+
+# ---- Experiment reads, as they run on the storage worker ---- #
+#
+# Each of these reads environment files -- every one the store knows, but for
+# the single-id read -- which is the whole of what the endpoints below cost.
+# They take the DataStore rather than a live ``ExperimentStore`` because the
+# executor is handed plain positional arguments, and they touch no server
+# state, so the worker is never looking at anything the loop may be editing
+# underneath it. Reading metadata from the files alone is still current: every
+# endpoint that changes an experiment persists it before it answers.
+
+
+def _search_experiments(store, query, sort_by, descending, offset, limit):
+    """Return one page of matches and the unpaged total, as ``(page, total)``.
+
+    Paging on the worker rather than after it keeps the memory a search costs
+    set by the page asked for, so the ranking never holds every experiment on
+    the server just to hand back the first few.
+    """
+    return ExperimentStore(store).search_page(
+        query=query,
+        sort_by=sort_by,
+        descending=descending,
+        offset=offset,
+        limit=limit,
+    )
+
+
+def _compare_experiments(store, env_ids):
+    return ExperimentStore(store).compare(env_ids)
+
+
+def _read_stored_experiment(store, eid):
+    """Return one environment's stored experiment, or ``None`` if it has none.
+
+    One file rather than all of them, but a file all the same: a large
+    environment is megabytes of window data in front of the few hundred bytes
+    of metadata being asked for, and parsing it is exactly the work the loop
+    must not be doing.
+    """
+    return ExperimentStore(store).get_experiment(eid)
+
+
+def _stored_experiment_map(store):
+    """Return every stored experiment, keyed by the environment it belongs to.
+
+    Keyed here rather than by the caller so that what crosses back from the
+    worker is already in the shape the overlay on the loop needs.
+    """
+    return {exp.env_id: exp for exp in ExperimentStore(store).list_experiments()}
 
 
 class ExperimentLogHandler(BaseHandler):
@@ -970,7 +1661,7 @@ class ExperimentLogHandler(BaseHandler):
         return value
 
     @staticmethod
-    def wrap_func(handler, args):
+    async def wrap_func(handler, args):
         action = args.get("action", "log")
         if action not in ExperimentLogHandler.VALID_ACTIONS:
             raise tornado.web.HTTPError(
@@ -978,7 +1669,6 @@ class ExperimentLogHandler(BaseHandler):
             )
 
         eid = extract_eid(args)
-        store = ExperimentStore(handler.storage, env_provider=handler.state.get)
 
         if action == "metrics":
             metrics = ExperimentLogHandler._require_mapping(args, "metrics")
@@ -992,20 +1682,56 @@ class ExperimentLogHandler(BaseHandler):
 
         try:
             if action == "log":
-                experiment = store.log_experiment(
+                experiment, is_new_env = await _write_experiment_metadata(
+                    handler,
                     eid,
-                    name=args.get("name"),
-                    params=params,
-                    tags=tags,
-                    description=args.get("description"),
+                    lambda store: store.log_experiment(
+                        eid,
+                        name=args.get("name"),
+                        params=params,
+                        tags=tags,
+                        description=args.get("description"),
+                    ),
                 )
             elif action == "metrics":
-                step = args.get("step")
-                for key, value in metrics.items():
-                    experiment = store.log_metric(eid, key, value, step)
+                rejected = []
+
+                def apply_metrics(store):
+                    """Apply the request's observations, holding back a rejection.
+
+                    The whole batch shares one read-append-write. Nothing can
+                    refuse a single observation -- an experiment that will not
+                    read, or one already finished, refuses the request before
+                    any of them is appended -- so either every observation in
+                    it is recorded or none is and nothing is written.
+
+                    The refusal is held rather than raised out of the mutation
+                    so that a refused request leaves the environment exactly
+                    as every other refused write leaves it: unfiled, unqueued,
+                    and answered from the one place that chooses a status.
+                    """
+                    try:
+                        return store.log_metrics(eid, metrics, args.get("step"))
+                    except (
+                        ExperimentFinishedError,
+                        TypeError,
+                        ValueError,
+                    ) as error:
+                        rejected.append(error)
+                        return None
+
+                experiment, is_new_env = await _write_experiment_metadata(
+                    handler, eid, apply_metrics
+                )
+                if rejected:
+                    raise rejected[0]
             else:
-                experiment = store.finish_experiment(
-                    eid, args.get("status", STATUS_FINISHED)
+                experiment, is_new_env = await _write_experiment_metadata(
+                    handler,
+                    eid,
+                    lambda store: store.finish_experiment(
+                        eid, args.get("status", STATUS_FINISHED)
+                    ),
                 )
         except ExperimentFinishedError as e:
             raise tornado.web.HTTPError(409, reason=str(e))
@@ -1016,10 +1742,9 @@ class ExperimentLogHandler(BaseHandler):
         except ValueError as e:
             raise tornado.web.HTTPError(400, reason=str(e))
 
-        is_new_env = eid not in handler.state
-        if is_new_env:
-            handler.state[eid] = {"jsons": {}, "reload": {}}
-        handler.state[eid]["experiment"] = experiment.to_dict()
+        # the store wrote the blob into the env the server is holding, so there
+        # is nothing left to mirror here; the env is marked so the autosave
+        # covers it too, whatever else on it has changed since.
         handler.mark_dirty(eid)
         if is_new_env:
             broadcast_envs(handler)
@@ -1034,11 +1759,11 @@ class ExperimentLogHandler(BaseHandler):
     @check_readonly_message(
         "Experiment logging is disabled while the server is in readonly mode"
     )
-    def post(self):
+    async def post(self):
         args = tornado.escape.json_decode(
             tornado.escape.to_basestring(self.request.body)
         )
-        self.wrap_func(self, args)
+        await self.wrap_func(self, args)
 
 
 class ExperimentSearchHandler(BaseHandler):
@@ -1157,7 +1882,7 @@ class ExperimentSearchHandler(BaseHandler):
         return value
 
     @staticmethod
-    def wrap_func(handler, args):
+    async def wrap_func(handler, args):
         query = ExperimentSearchHandler._require_text(args, "query")
         sort_by = ExperimentSearchHandler._require_text(args, "sort_by")
         limit = ExperimentSearchHandler._require_index(
@@ -1170,14 +1895,18 @@ class ExperimentSearchHandler(BaseHandler):
         descending = ExperimentSearchHandler._require_flag(args, "descending", True)
         ExperimentSearchHandler._require_window(offset, limit)
 
-        store = ExperimentStore(handler.storage, env_provider=handler.state.get)
         try:
-            page, total = store.search_page(
-                query=query,
-                sort_by=sort_by or DEFAULT_SORT_FIELD,
-                descending=descending,
-                offset=offset,
-                limit=limit,
+            # searching reads every environment on disk -- the longest read the
+            # server makes, and the one it must not make on the loop.
+            page, total = await run_on_storage_executor(
+                handler,
+                _search_experiments,
+                handler.storage,
+                query,
+                sort_by or DEFAULT_SORT_FIELD,
+                descending,
+                offset,
+                limit,
             )
         except QueryParseError as e:
             raise tornado.web.HTTPError(400, reason=str(e))
@@ -1193,8 +1922,8 @@ class ExperimentSearchHandler(BaseHandler):
         )
 
     @check_auth
-    def post(self):
-        self.wrap_func(self, _decode_json_body(self.request.body))
+    async def post(self):
+        await self.wrap_func(self, _decode_json_body(self.request.body))
 
 
 class ExperimentCompareHandler(BaseHandler):
@@ -1272,19 +2001,20 @@ class ExperimentCompareHandler(BaseHandler):
         return value
 
     @staticmethod
-    def wrap_func(handler, args):
+    async def wrap_func(handler, args):
         env_ids = ExperimentCompareHandler._require_env_ids(args)
-        store = ExperimentStore(handler.storage, env_provider=handler.state.get)
         try:
-            comparison = store.compare(env_ids)
+            comparison = await run_on_storage_executor(
+                handler, _compare_experiments, handler.storage, env_ids
+            )
         except KeyError as e:
             raise tornado.web.HTTPError(404, reason=str(e.args[0]))
 
         handler.write_json(comparison)
 
     @check_auth
-    def post(self):
-        self.wrap_func(self, _decode_json_body(self.request.body))
+    async def post(self):
+        await self.wrap_func(self, _decode_json_body(self.request.body))
 
 
 class ExperimentSuggestHandler(BaseHandler):
@@ -1344,21 +2074,35 @@ class TagsHandler(BaseHandler):
         return experiment
 
     @staticmethod
-    def _read_experiment(handler, eid):
-        """Read one experiment without materializing unrelated environments."""
+    async def _read_experiment(handler, eid):
+        """Read one experiment without materializing unrelated environments.
+
+        An env the server is already holding answers from memory, on the loop,
+        for nothing. Only the fall-through goes to disk, and it goes there on
+        the storage worker: reading it here would park the loop behind a file
+        read for the whole of every other request the server has in flight.
+        """
         env = handler.state.get(eid)
-        if env is None or (isinstance(env, LazyEnvData) and not env.is_loaded):
-            return ExperimentStore(handler.storage).get_experiment(eid)
-        experiment = TagsHandler._experiment_from_env(eid, env)
-        if experiment is not None:
-            return experiment
-        return ExperimentStore(handler.storage).get_experiment(eid)
+        if env is not None and not (isinstance(env, LazyEnvData) and not env.is_loaded):
+            experiment = TagsHandler._experiment_from_env(eid, env)
+            if experiment is not None:
+                return experiment
+        return await run_on_storage_executor(
+            handler, _read_stored_experiment, handler.storage, eid
+        )
 
     @staticmethod
-    def _experiment_map(handler):
-        """Return stored experiments overlaid with materialized state only."""
-        store = ExperimentStore(handler.storage)
-        experiments = {exp.env_id: exp for exp in store.list_experiments()}
+    async def _experiment_map(handler):
+        """Return stored experiments overlaid with materialized state only.
+
+        The overlay is applied after the read rather than before it, so an env
+        the loop tagged while the worker was reading is the version that
+        answers: the worker's copy is a snapshot of the files as they were when
+        it started, and the live env is what the server is serving now.
+        """
+        experiments = await run_on_storage_executor(
+            handler, _stored_experiment_map, handler.storage
+        )
         for eid, env in handler.state.items():
             if isinstance(env, LazyEnvData) and not env.is_loaded:
                 continue
@@ -1368,13 +2112,13 @@ class TagsHandler(BaseHandler):
         return experiments
 
     @staticmethod
-    def _write_tags(handler, eid=None):
+    async def _write_tags(handler, eid=None):
         if eid is not None:
-            experiment = TagsHandler._read_experiment(handler, eid)
+            experiment = await TagsHandler._read_experiment(handler, eid)
             tags = tags_to_mapping(experiment.tags) if experiment else {}
             handler.write_json(tags)
             return
-        experiments = TagsHandler._experiment_map(handler)
+        experiments = await TagsHandler._experiment_map(handler)
         tag_map = {
             env_id: tags_to_mapping(experiment.tags)
             for env_id, experiment in experiments.items()
@@ -1383,7 +2127,7 @@ class TagsHandler(BaseHandler):
         handler.write_json(tag_map)
 
     @staticmethod
-    def wrap_func(handler, args):
+    async def wrap_func(handler, args):
         action = args.get("action", "set")
         if action not in TagsHandler.VALID_ACTIONS:
             raise tornado.web.HTTPError(
@@ -1392,7 +2136,7 @@ class TagsHandler(BaseHandler):
 
         if action == "get":
             eid = extract_eid(args) if args.get("eid") is not None else None
-            TagsHandler._write_tags(handler, eid)
+            await TagsHandler._write_tags(handler, eid)
             return
 
         if handler.readonly:
@@ -1411,20 +2155,18 @@ class TagsHandler(BaseHandler):
 
         eid = extract_eid(args)
         append = args.get("append", False)
-        store = ExperimentStore(handler.storage)
-        env = handler.state.get(eid)
-        is_new_env = env is None
-        if is_new_env:
-            env = {"jsons": {}, "reload": {}}
         try:
-            experiment = store.update_tags(
-                eid, args["tags"], append=append, env_data=env
+            # tags share the environment file with the experiment they organise
+            # and with every window in it, so setting one goes through the same
+            # single writer as the rest: applied to the live env here, queued
+            # onto the storage worker behind whatever the loop queued before it.
+            experiment, is_new_env = await _write_experiment_metadata(
+                handler,
+                eid,
+                lambda store: store.update_tags(eid, args["tags"], append=append),
             )
         except (TypeError, ValueError) as error:
             raise tornado.web.HTTPError(400, reason=str(error))
-
-        if is_new_env:
-            handler.state[eid] = env
 
         tags = tags_to_mapping(experiment.tags)
         if is_new_env:
@@ -1433,15 +2175,279 @@ class TagsHandler(BaseHandler):
         handler.write_json(tags)
 
     @check_auth
-    def get(self):
+    async def get(self):
         eid = self.get_query_argument("eid", default=None)
-        self.wrap_func(self, {"action": "get", "eid": eid})
+        await self.wrap_func(self, {"action": "get", "eid": eid})
 
     @check_auth
-    def post(self):
-        self.wrap_func(self, _decode_json_body(self.request.body))
+    async def post(self):
+        await self.wrap_func(self, _decode_json_body(self.request.body))
 
 
 class HealthHandler(BaseHandler):
     def get(self):
         self.write({"status": "ok"})
+
+
+class InternalHandler(BaseHandler):
+    scope = internal.READ
+
+    def allowed(self):
+        return internal.is_signed(self.request, self.scope)
+
+    def prepare(self):
+        if not self.allowed():
+            self.set_status(401)
+            self.finish({"error": "This endpoint needs a signed request."})
+
+
+class ActivityHandler(InternalHandler):
+    """Reports who is connected to each workspace this instance currently holds.
+
+    Only ever the instance's own share of them: the proxy hashes each workspace
+    onto exactly one instance, so a caller wanting the whole deployment asks every
+    instance and concatenates. Carries no environment data or plot contents, only
+    counts, but it does name every workspace on the instance, so it is served only
+    on the internal port, and only to a request signed with a read key.
+    """
+
+    # Registered against the application rather than a state, because it
+    # reports on every workspace rather than acting inside one. Named apart from
+    # the inherited accessor so it does not collide with that read-only view.
+    _manager = None
+
+    def initialize(self, app=None):
+        """Take only the workspace manager, not a state to act within.
+
+        This endpoint reports counts and never touches environments or
+        rendering, so it has no use for the rest and no reason to fail if one is
+        missing.
+        """
+        self._manager = getattr(app, "workspace_env_manager", None)
+
+    def gather(self, stored=None):
+        """Every workspace this instance can say anything about.
+
+        Split out from get so the metrics endpoint reports the same numbers
+        rather than collecting them a second way, which is how two endpoints end
+        up disagreeing about the same deployment.
+        """
+        manager = self._manager
+        workspaces = {}
+        if manager is not None:
+            for workspace_id, space in manager.workspace_spaces():
+                entry = space.activity()
+                entry["workspace_id"] = str(workspace_id)
+                workspaces[entry["workspace_id"]] = entry
+
+            # Every instance shares the env volume, so the disk pass also turns up
+            # workspaces this instance does not serve. Reporting them is harmless
+            # and it is what lets a caller see a workspace nobody has touched since
+            # the last restart, which the socket pass alone cannot show.
+            if stored is None:
+                stored = manager.stored_workspaces()
+            for workspace_id, on_disk in stored.items():
+                entry = workspaces.setdefault(
+                    workspace_id,
+                    {
+                        "workspace_id": workspace_id,
+                        "slug": None,
+                        "viewers": 0,
+                        "writers": 0,
+                        "last_active_at": None,
+                        # Zero rather than absent. This instance counts, and a
+                        # workspace it has not served since starting has had no
+                        # work done on it, which is a real answer. Leaving them
+                        # out would say the counters are unavailable, which is
+                        # what a caller should be told about an older server.
+                        "writes": 0,
+                        "broadcasts": 0,
+                        "broadcast_bytes": 0,
+                        "active_hour": None,
+                        "active_minutes_mask": 0,
+                    },
+                )
+                entry["bytes"] = on_disk["bytes"]
+                if not entry.get("last_active_at"):
+                    entry["last_active_at"] = on_disk["last_active_at"]
+
+        return list(workspaces.values())
+
+    async def stored(self):
+        if self._manager is None:
+            return {}
+        return await self._manager.stored_workspaces_off_loop()
+
+    async def get(self):
+        self.write({"workspaces": self.gather(await self.stored())})
+
+
+class MetricsHandler(ActivityHandler):
+    """The same workspace numbers, in the format a Prometheus scrape wants.
+
+    Inherits the gathering rather than repeating it. Like the activity endpoint
+    it names every workspace on the instance, so it is served only on the
+    internal port. Prometheus cannot sign a request, so a metrics token is
+    accepted here as well as a read signature.
+    """
+
+    def allowed(self):
+        return internal.has_metrics_token(self.request) or super().allowed()
+
+    async def get(self):
+        stored = await self.stored()
+        samples = [metrics.sample_from_activity(entry) for entry in self.gather(stored)]
+        # The version parameter is part of the format's content type. Scrapers
+        # accept a bare text/plain, but tools that inspect the header expect it.
+        self.set_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+        self.write(metrics.render(samples))
+
+
+class EvictHandler(InternalHandler):
+    """Closes the sockets a workspace still has open on this instance.
+
+    The gateway calls this the moment a workspace is suspended or moved to the
+    trash. Without it the refusal only takes effect at the next resolve, and a
+    socket already open never resolves again, so a tab that was watching when
+    the workspace was switched off carries on watching.
+
+    Served on the internal port only, to a request signed with an admin key: it
+    acts on a workspace by name and nothing outside the deployment has any
+    business asking for that.
+    """
+
+    scope = internal.ADMIN
+    _app = None
+
+    def initialize(self, app=None):
+        self._app = app
+
+    def post(self):
+        try:
+            payload = tornado.escape.json_decode(self.request.body or b"{}")
+        except ValueError:
+            self.set_status(400)
+            self.write({"error": "body must be JSON"})
+            return
+
+        slug = (payload.get("workspace_slug") or "").strip()
+        if not slug:
+            self.set_status(400)
+            self.write({"error": "workspace_slug is required"})
+            return
+
+        reason = (payload.get("reason") or "").strip() or None
+        evict = getattr(self._app, "evict_workspace", None)
+        if evict is None:
+            self.set_status(503)
+            self.write({"error": "this server has no workspace manager"})
+            return
+
+        closed = evict(slug, reason) if reason else evict(slug)
+        self.write({"workspace_slug": slug, "closed": closed})
+
+
+class RetireHandler(InternalHandler):
+    """Removes the environments a workspace's plan no longer keeps.
+
+    The gateway decides who is due and how far back their plan reaches, because
+    it is the one holding plans and workspaces. This end only knows how to find
+    a workspace's aged environments and remove them properly, which is why the
+    retention window arrives in the request rather than being configured here.
+
+    Internal, like the other underscore endpoints. It names a workspace and
+    deletes work inside it, so it is served on the internal port only, to a
+    request signed with an admin key.
+    """
+
+    scope = internal.ADMIN
+    _app = None
+
+    def initialize(self, app=None):
+        self._app = app
+
+    async def post(self):
+        try:
+            payload = tornado.escape.json_decode(self.request.body or b"{}")
+        except ValueError:
+            self.set_status(400)
+            self.write({"error": "body must be JSON"})
+            return
+
+        workspace_id = (str(payload.get("workspace_id") or "")).strip()
+        if not workspace_id:
+            self.set_status(400)
+            self.write({"error": "workspace_id is required"})
+            return
+
+        older_than_days = payload.get("older_than_days")
+        try:
+            older_than_days = float(older_than_days)
+        except (TypeError, ValueError):
+            self.set_status(400)
+            self.write({"error": "older_than_days must be a number"})
+            return
+        if not math.isfinite(older_than_days) or older_than_days <= 0:
+            self.set_status(400)
+            self.write({"error": "older_than_days must be greater than zero"})
+            return
+
+        retire = getattr(self._app, "retire_workspace_off_loop", None)
+        if retire is None:
+            self.set_status(503)
+            self.write({"error": "this server has no workspace manager"})
+            return
+
+        try:
+            answer = await retire(
+                workspace_id,
+                older_than_days,
+                dry_run=bool(payload.get("dry_run", True)),
+            )
+        except ValueError:
+            self.set_status(400)
+            self.write({"error": "invalid workspace id"})
+            return
+        self.write(answer)
+
+
+class DropHandler(InternalHandler):
+    """Removes a whole workspace from this instance, files included.
+
+    Called by the gateway once a workspace's rows are gone for good: emptied
+    from the trash, or taken with a deleted account. Internal like the other
+    underscore endpoints: served on the internal port only, to a request signed
+    with an admin key.
+    """
+
+    scope = internal.ADMIN
+    _app = None
+
+    def initialize(self, app=None):
+        self._app = app
+
+    async def post(self):
+        try:
+            payload = tornado.escape.json_decode(self.request.body or b"{}")
+        except ValueError:
+            self.set_status(400)
+            self.write({"error": "body must be JSON"})
+            return
+
+        drop = getattr(self._app, "drop_workspace", None)
+        if drop is None:
+            self.set_status(503)
+            self.write({"error": "this server has no workspace manager"})
+            return
+
+        try:
+            answer, pending = drop(payload.get("workspace_id"))
+        except ValueError:
+            self.set_status(400)
+            self.write({"error": "workspace_id is not a workspace id"})
+            return
+
+        freed = await asyncio.wrap_future(pending)
+        answer["removed"] = freed is not None
+        answer["bytes"] = freed or 0
+        self.write(answer)

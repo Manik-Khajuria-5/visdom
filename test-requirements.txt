@@ -1,6 +1,7 @@
-pytest>=9.1.1
+pytest>=9.2.0
 pytest-cov
 matplotlib
+plotly>=6.0
 numpy
 av
 tensorflow
@@ -8,5 +9,6 @@ scikit-learn
 xgboost
 --extra-index-url https://download.pytorch.org/whl/cpu
 torch
-beautifulsoup4  
+lightning
+beautifulsoup4
 lxml

@@ -11,7 +11,6 @@ from importlib import metadata
 from io import open
 from setuptools import setup, find_packages
 
-
 try:
     import torch
     from packaging.version import parse
@@ -56,9 +55,15 @@ setup(
     # Metadata
     name="visdom",
     version=version,
-    author="Jack Urbanek, Allan Jabri, Laurens van der Maaten",
-    author_email="jju@fb.com",
-    url="https://github.com/facebookresearch/visdom",
+    author="FOSSASIA",
+    author_email="office@fossasia.org",
+    url="https://visdom.dev",
+    project_urls={
+        "Homepage": "https://visdom.dev",
+        "Source": "https://github.com/fossasia/visdom",
+        "Issues": "https://github.com/fossasia/visdom/issues",
+        "Releases": "https://github.com/fossasia/visdom/releases",
+    },
     description="A tool for visualizing live, rich data for Torch and Numpy",
     long_description_content_type="text/markdown",
     long_description=readme,
@@ -67,7 +72,9 @@ setup(
     # Package info
     packages=find_packages(where="py", exclude=["tests", "tests.*"]),
     package_dir={"": "py"},
-    package_data={"visdom": ["static/*.*", "static/**/*", "py.typed", "*.pyi"]},
+    package_data={
+        "visdom": ["static/*.*", "static/**/*", "py.typed", "*.pyi", "VERSION"]
+    },
     include_package_data=True,
     zip_safe=False,
     install_requires=requirements,

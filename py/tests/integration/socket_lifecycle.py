@@ -18,11 +18,15 @@ There is no HTTP here, but there is a real ``Application`` and real handler
 dispatch, which is what ``integration`` means in this suite.
 """
 
+import asyncio
 import json
+import types
+from unittest import mock
 
 import pytest
 
 from visdom.server.app import Application
+from visdom.server.handlers import socket_handlers
 from visdom.server.handlers.socket_handlers import (
     SocketFailureReason,
     SocketWrapper,
@@ -122,6 +126,77 @@ def test_opening_only_notifies_the_new_socket(app):
     open_sub(app)
 
     assert len(first.messages) == before
+
+
+def test_broadcast_layouts_encodes_once_for_every_subscriber(app):
+    """One encode per broadcast, not one per recipient.
+
+    ``initialize`` calls ``broadcast_layouts()`` with no argument, so each new
+    connection sends the layouts to every subscriber already registered --
+    encoding inside the loop made that quadratic in open tabs. ``socket_double``
+    skips the subclass ``initialize`` (see ``testutils.sockets``), so the
+    all-subscribers path is driven directly here.
+    """
+    app.layouts = '[["view A", {"win_0": [0, 0, 3, 3]}]]'
+    subs = [open_sub(app) for _ in range(3)]
+    for sub in subs:
+        sub.messages.clear()
+
+    calls = []
+    real = socket_handlers.json.dumps
+
+    def counted(*args, **kwargs):
+        calls.append(args[0] if args else None)
+        return real(*args, **kwargs)
+
+    with mock.patch.object(socket_handlers.json, "dumps", counted):
+        subs[0].broadcast_layouts()
+
+    assert len(calls) == 1
+    first = subs[0].messages[0]
+    assert [list(s.messages) for s in subs] == [[first]] * 3
+    assert json.loads(first)["data"] == app.layouts
+
+
+def test_broadcast_layouts_to_an_explicit_subscriber_list_reaches_only_it(app):
+    """``open`` hands in ``[self]``; that must stay a single-recipient send."""
+    subs = [open_sub(app) for _ in range(3)]
+    for sub in subs:
+        sub.messages.clear()
+
+    subs[0].broadcast_layouts([subs[1]])
+
+    assert len(subs[1].messages) == 1
+    assert list(subs[0].messages) == []
+    assert list(subs[2].messages) == []
+
+
+def test_broadcast_layouts_with_an_empty_generator_does_not_encode(app):
+    """A generator is truthy even when it yields nothing, so it is drained first."""
+    sub = open_sub(app)
+
+    calls = []
+    real = socket_handlers.json.dumps
+
+    def counted(*args, **kwargs):
+        calls.append(args[0] if args else None)
+        return real(*args, **kwargs)
+
+    with mock.patch.object(socket_handlers.json, "dumps", counted):
+        sub.broadcast_layouts(s for s in [])
+
+    assert calls == []
+
+
+def test_broadcast_layouts_to_a_generator_of_subscribers_still_sends(app):
+    """Draining it for the emptiness check must not consume the recipients."""
+    subs = [open_sub(app) for _ in range(3)]
+    for sub in subs:
+        sub.messages.clear()
+
+    subs[0].broadcast_layouts(s for s in subs[:2])
+
+    assert [len(s.messages) for s in subs] == [1, 1, 0]
 
 
 # -- Opening a source --------------------------------------------------------
@@ -226,6 +301,79 @@ def test_reopening_keeps_the_socket_under_its_first_sid(app):
     assert list(app.subs) == [first_sid]
 
 
+# -- Shutdown ----------------------------------------------------------------
+
+
+def test_shutdown_closes_every_open_connection(app):
+    """``close_connections`` hangs up on subscribers and sources alike."""
+    first = open_sub(app)
+    second = open_sub(app)
+    source = open_source(app)
+
+    app.server_state.close_connections()
+
+    assert app.subs == {}
+    assert app.sources == {}
+    assert first.sid not in app.subs
+    assert second.sid not in app.subs
+    assert source.sid not in app.sources
+
+
+def test_shutdown_clears_the_registries_the_handlers_share(app):
+    """The state's own containers are emptied, not replaced.
+
+    Shutdown used to rebind ``app.subs`` to a fresh list, which left the
+    dictionary that ``ServerState`` and every handler hold still full.
+    """
+    subs = app.server_state.subs
+    sources = app.server_state.sources
+    open_sub(app)
+    open_source(app)
+
+    app.server_state.close_connections()
+
+    assert app.server_state.subs is subs
+    assert app.server_state.sources is sources
+    assert subs == {}
+    assert sources == {}
+
+
+def test_shutdown_forgets_a_connection_that_fails_to_close(app):
+    """One socket raising on close does not strand the others."""
+
+    class Unclosable:
+        def close(self):
+            raise RuntimeError("socket already gone")
+
+    app.subs["broken"] = Unclosable()
+    sub = open_sub(app)
+
+    app.server_state.close_connections()
+
+    assert app.subs == {}
+    assert sub.sid not in app.subs
+
+
+def test_shutdown_stops_the_polling_reaper(app):
+    """The monitor that reaps idle polling sockets is stopped too."""
+    stopped = []
+    app.server_state._socket_wrap_monitor = types.SimpleNamespace(
+        stop=lambda: stopped.append(True)
+    )
+
+    app.server_state.close_connections()
+
+    assert stopped == [True]
+
+
+def test_shutdown_without_connections_is_a_noop(app):
+    """Stopping a server nobody connected to is harmless."""
+    app.server_state.close_connections()
+
+    assert app.subs == {}
+    assert app.sources == {}
+
+
 # -- Message queue -----------------------------------------------------------
 
 
@@ -257,7 +405,7 @@ def test_readonly_socket_ignores_commands(readonly_app):
     readonly_app.state["expt"] = {"jsons": {}, "reload": {}}
     sub = open_sub(readonly_app)
 
-    sub.on_message(json.dumps({"cmd": "delete_env", "eid": "expt"}))
+    asyncio.run(sub.on_message(json.dumps({"cmd": "delete_env", "eid": "expt"})))
 
     assert "expt" in readonly_app.state
 
@@ -267,7 +415,7 @@ def test_readonly_socket_ignores_an_unknown_command(readonly_app):
     sub = open_sub(readonly_app)
     before = len(sub.messages)
 
-    sub.on_message(json.dumps({"cmd": "not_a_command"}))
+    asyncio.run(sub.on_message(json.dumps({"cmd": "not_a_command"})))
 
     assert len(sub.messages) == before
 

@@ -31,6 +31,7 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 
+from testutils import recording_array
 from visdom import (
     _average_precision,
     _binary_clf_curve,
@@ -311,9 +312,14 @@ def test_curve_legend_warns_when_a_legend_is_unusable(legend):
 
 
 def test_curve_legend_passes_a_valid_legend_through():
-    """Two or more elements are accepted verbatim, as a list."""
+    """A legend of the required length is accepted verbatim, as a list."""
     assert _curve_legend(("a", "b"), ["ROC", "Chance"]) == ["a", "b"]
-    assert _curve_legend(["a", "b", "c"], ["ROC", "Chance"]) == ["a", "b", "c"]
+
+
+def test_curve_legend_drops_labels_beyond_the_required_count():
+    """Extra labels would name traces the plot does not draw."""
+    assert _curve_legend(["a", "b", "c"], ["ROC", "Chance"]) == ["a", "b"]
+    assert _curve_legend(["a", "b"], ["PR", "Baseline"], required=1) == ["a"]
 
 
 @pytest.mark.parametrize(
@@ -442,6 +448,87 @@ def test_confusion_matrix_rejects_bad_input(y_true, y_pred, message):
         _compute_confusion_matrix(np.asarray(y_true), np.asarray(y_pred), [0, 1])
 
 
+def test_confusion_matrix_counts_without_iterating_the_samples():
+    """The label dict is consulted per distinct value, not per sample.
+
+    The counting used to be a Python ``for t, p in zip(y_true, y_pred)`` with
+    two dict lookups and an in-place matrix increment per sample, so a run of
+    20k predictions cost 11 ms to tally ten labels.
+    """
+    y_true = recording_array([0, 1, 1, 2, 0, 1], dtype=int)
+    y_pred = recording_array([0, 1, 2, 2, 1, 1], dtype=int)
+    cm = _compute_confusion_matrix(y_true, y_pred, [0, 1, 2])
+    np.testing.assert_array_equal(cm, [[1, 1, 0], [0, 2, 1], [0, 0, 1]])
+    assert y_true.counts["iter"] == 0 and y_true.counts["getitem"] == 0
+    assert y_pred.counts["iter"] == 0 and y_pred.counts["getitem"] == 0
+
+
+@pytest.mark.parametrize("n", [1, 7, 300])
+def test_confusion_matrix_matches_a_per_sample_tally(n):
+    """Cross-check against the loop it replaced, unknown labels included.
+
+    The value vectors carry labels that are deliberately absent from
+    ``labels``, so both the kept and the skipped counts are exercised.
+    """
+    rng = np.random.default_rng(n)
+    labels = [0, 1, 2]
+    pool = np.array(labels + [9])
+    y_true = pool[rng.integers(0, pool.shape[0], n)]
+    y_pred = pool[rng.integers(0, pool.shape[0], n)]
+
+    expected = np.zeros((len(labels), len(labels)), dtype=int)
+    for actual, predicted in zip(y_true.tolist(), y_pred.tolist()):
+        if actual in labels and predicted in labels:
+            expected[labels.index(actual), labels.index(predicted)] += 1
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        cm = _compute_confusion_matrix(y_true, y_pred, labels)
+    np.testing.assert_array_equal(cm, expected)
+
+
+def test_confusion_matrix_tolerates_an_unsorted_label_list():
+    """``labels`` fixes the row and column order; it is not re-sorted.
+
+    The vectorised mapping goes through ``np.unique`` on the *values*, which is
+    sorted, so the indices it produces have to come back out of the caller's
+    own ``labels`` order.
+    """
+    cm = _compute_confusion_matrix(np.array([2, 0]), np.array([0, 2]), [2, 0, 1])
+    assert cm[0][1] == 1
+    assert cm[1][0] == 1
+    assert cm.sum() == 2
+
+
+@pytest.mark.parametrize(
+    "y_true, y_pred, labels, expected, skipped",
+    [
+        ([0, None, 1], [0, 1, 1], [0, 1], [[1, 0], [0, 1]], 1),
+        (["a", 1], [1, "a"], ["a", 1], [[0, 1], [1, 0]], 0),
+        ([None, None], [None, None], [None], [[2]], 0),
+    ],
+)
+def test_confusion_matrix_accepts_labels_that_cannot_be_sorted(
+    y_true, y_pred, labels, expected, skipped
+):
+    """Object arrays keep the per-sample lookup, which only needs hashing.
+
+    ``np.unique`` sorts, so an object array holding ``None`` beside numbers,
+    or numbers beside strings, raises a TypeError on comparison. The loop this
+    replaced never ordered anything, so those inputs used to work and still
+    have to.
+    """
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        cm = _compute_confusion_matrix(
+            np.asarray(y_true, dtype=object),
+            np.asarray(y_pred, dtype=object),
+            labels,
+        )
+    np.testing.assert_array_equal(cm, expected)
+    assert len(caught) == (1 if skipped else 0)
+
+
 def test_roc_curve_from_raw_labels_sends_two_traces(capture_send):
     """The curve itself plus the dashed chance baseline."""
     sent = capture_send(
@@ -559,12 +646,95 @@ def test_pr_curve_default_title_carries_the_average_precision(capture_send):
     assert sent["payload"]["opts"]["ylabel"] == "Precision"
 
 
-def test_pr_curve_from_precomputed_points_infers_the_baseline(capture_send):
-    """With recall starting at 0, precision[0] stands in for the positive rate."""
+def test_pr_curve_from_precomputed_points_omits_the_baseline(capture_send):
+    """Precision at recall 0 is a curve endpoint, not the positive rate.
+
+    Precision and recall are both ratios and neither carries the class
+    counts, so the positive rate cannot be recovered from precomputed
+    points -- not even when recall starts at 0.
+    """
     sent = capture_send(
         lambda v: v.pr_curve(recall=[0.0, 0.5, 1.0], precision=[0.4, 0.4, 0.4])
     )
-    assert sent["payload"]["data"][1]["y"] == [0.4, 0.4]
+    assert len(sent["payload"]["data"]) == 1
+
+
+def test_pr_curve_auc_matches_sklearn_when_recall_ties(capture_send):
+    """Tied recall points must not skew the average precision.
+
+    ``precision_recall_curve`` returns several points sharing a recall value
+    for any data the classes overlap in. Sorting on recall alone leaves their
+    order to the sort's tie-breaking, which pairs a recall with the wrong
+    precision and quietly moves the area.
+    """
+    sklearn_metrics = pytest.importorskip("sklearn.metrics")
+
+    for seed in range(10):
+        rng = np.random.RandomState(seed)
+        size = rng.randint(15, 60)
+        y_true = rng.randint(0, 2, size=size)
+        if y_true.sum() in (0, size):
+            continue
+        # Rounding the scores forces the ties this is about.
+        y_score = np.round(
+            y_true * rng.uniform(0.3, 0.7, size=size) + rng.uniform(0, 1, size=size), 1
+        )
+        precision, recall, _ = sklearn_metrics.precision_recall_curve(y_true, y_score)
+
+        sent = capture_send(
+            lambda v, precision=precision, recall=recall: v.pr_curve(
+                precision=precision, recall=recall
+            )
+        )
+
+        title = sent["payload"]["opts"]["title"]
+        auc = float(title.rsplit("AUC=", 1)[1].rstrip(")"))
+        expected = sklearn_metrics.average_precision_score(y_true, y_score)
+        assert auc == pytest.approx(expected, abs=5e-5)
+
+
+@pytest.mark.parametrize(
+    "dtype", [np.uint8, np.int16, np.float32], ids=["uint8", "int16", "float32"]
+)
+def test_pr_curve_breaks_recall_ties_whatever_the_precision_dtype(dtype):
+    """The tie-break must reorder the group, for signed and unsigned alike.
+
+    The tied pair is given in ascending precision so that leaving it alone
+    fails: a sort on recall with no tie-break would keep it, and negating an
+    unsigned array wraps rather than changing sign, turning ``0``/``1`` into
+    ``0``/``255`` and keeping it just the same.
+    """
+    recall = np.array([0.0, 0.5, 0.5, 1.0])
+    precision = np.array([1, 0, 1, 0], dtype=dtype)
+
+    _, ordered = _coerce_curve_xy(
+        recall, precision, "recall", "precision", y_tiebreak_descending=True
+    )
+
+    assert list(ordered) == [1, 1, 0, 0]
+
+
+def test_roc_curve_auc_is_unaffected_by_the_pr_tiebreak(capture_send):
+    """ROC integrates a trapezoid, so its points keep their plain ordering."""
+    sklearn_metrics = pytest.importorskip("sklearn.metrics")
+
+    for seed in range(10):
+        rng = np.random.RandomState(seed)
+        size = rng.randint(15, 60)
+        y_true = rng.randint(0, 2, size=size)
+        if y_true.sum() in (0, size):
+            continue
+        y_score = np.round(
+            y_true * rng.uniform(0.3, 0.7, size=size) + rng.uniform(0, 1, size=size), 1
+        )
+        fpr, tpr, _ = sklearn_metrics.roc_curve(y_true, y_score)
+
+        sent = capture_send(lambda v, fpr=fpr, tpr=tpr: v.roc_curve(fpr=fpr, tpr=tpr))
+
+        title = sent["payload"]["opts"]["title"]
+        auc = float(title.rsplit("AUC=", 1)[1].rstrip(")"))
+        expected = sklearn_metrics.roc_auc_score(y_true, y_score)
+        assert auc == pytest.approx(expected, abs=5e-5)
 
 
 def test_pr_curve_omits_the_baseline_when_it_cannot_be_inferred(capture_send):
@@ -573,6 +743,58 @@ def test_pr_curve_omits_the_baseline_when_it_cannot_be_inferred(capture_send):
         lambda v: v.pr_curve(recall=[0.2, 0.6, 1.0], precision=[0.4, 0.4, 0.4])
     )
     assert len(sent["payload"]["data"]) == 1
+
+
+def test_pr_curve_keeps_a_single_legend_label_without_a_baseline(capture_send):
+    """One label is enough when only the curve is drawn."""
+    sent = capture_send(
+        lambda v: v.pr_curve(
+            recall=[0.0, 0.5, 1.0],
+            precision=[0.4, 0.4, 0.4],
+            opts={"legend": ["My Curve"]},
+        )
+    )
+    assert [d["name"] for d in sent["payload"]["data"]] == ["My Curve"]
+    assert sent["payload"]["opts"]["legend"] == ["My Curve"]
+
+
+def test_pr_curve_drops_extra_legend_labels_without_a_baseline(capture_send):
+    """A legend must not name traces the plot does not draw."""
+    sent = capture_send(
+        lambda v: v.pr_curve(
+            recall=[0.0, 0.5, 1.0],
+            precision=[0.4, 0.4, 0.4],
+            opts={"legend": ["Curve", "Baseline", "Extra"]},
+        )
+    )
+    assert [d["name"] for d in sent["payload"]["data"]] == ["Curve"]
+    assert sent["payload"]["opts"]["legend"] == ["Curve"]
+
+
+def test_pr_curve_drops_extra_legend_labels_with_a_baseline(capture_send):
+    """The same holds for the two-trace case."""
+    sent = capture_send(
+        lambda v: v.pr_curve(
+            y_true=[0, 0, 0, 1],
+            y_score=[0.1, 0.2, 0.3, 0.9],
+            opts={"legend": ["Curve", "Base", "Extra", "More"]},
+        )
+    )
+    assert [d["name"] for d in sent["payload"]["data"]] == ["Curve", "Base"]
+    assert sent["payload"]["opts"]["legend"] == ["Curve", "Base"]
+
+
+def test_roc_curve_drops_extra_legend_labels(capture_send):
+    """roc_curve always draws two traces, so it keeps exactly two labels."""
+    sent = capture_send(
+        lambda v: v.roc_curve(
+            y_true=[0, 0, 0, 1],
+            y_score=[0.1, 0.2, 0.3, 0.9],
+            opts={"legend": ["Roc", "Chance", "Extra"]},
+        )
+    )
+    assert [d["name"] for d in sent["payload"]["data"]] == ["Roc", "Chance"]
+    assert sent["payload"]["opts"]["legend"] == ["Roc", "Chance"]
 
 
 @pytest.mark.parametrize(
@@ -689,3 +911,61 @@ def test_confusion_matrix_input_errors(offline_client, kwargs, message):
     """Every ValueError guard on the public method."""
     with pytest.raises(ValueError, match=message):
         offline_client.confusion_matrix(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "dtype,value", [(np.float16, 40000), (np.int64, 2**62), (np.uint64, 2**63)]
+)
+@pytest.mark.parametrize("normalize", [None, "true", "pred", "all"])
+def test_confusion_matrix_accumulates_counts_without_overflow(
+    capture_send, dtype, value, normalize
+):
+    matrix = np.full((2, 2), value, dtype=dtype)
+    original = matrix.copy()
+    with np.errstate(over="raise", invalid="raise"):
+        sent = capture_send(
+            lambda v: v.confusion_matrix(
+                cm=matrix, normalize=normalize, opts={"showPercent": True}
+            )
+        )
+    payload = sent["payload"]
+    expected = (
+        matrix
+        if normalize is None
+        else np.full((2, 2), 0.25 if normalize == "all" else 0.5)
+    )
+    np.testing.assert_allclose(payload["data"][0]["z"], expected)
+    percent = "50.0%" if normalize in ("true", "pred") else "25.0%"
+    assert all(
+        a["text"].endswith("<br>" + percent) for a in payload["layout"]["annotations"]
+    )
+    if np.issubdtype(dtype, np.integer):
+        assert all(
+            a["text"].startswith(str(value) + "<br>")
+            for a in payload["layout"]["annotations"]
+        )
+    np.testing.assert_array_equal(matrix, original)
+
+
+@pytest.mark.parametrize("dtype", [np.float16, np.float32, np.float64, np.longdouble])
+@pytest.mark.parametrize("method", ["roc_curve", "pr_curve"])
+def test_curves_accept_extreme_finite_scores(capture_send, method, dtype):
+    limit = np.finfo(dtype).max
+    scores = np.array([-limit, -limit, limit, limit], dtype=dtype)
+    original = scores.copy()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        payload = capture_send(
+            lambda client: getattr(client, method)(
+                y_true=np.array([0, 0, 1, 1]), y_score=scores
+            )
+        )["payload"]
+    curve = payload["data"][0]
+    if method == "roc_curve":
+        assert curve["x"] == [0.0, 0.0, 1.0]
+        assert curve["y"] == [0.0, 1.0, 1.0]
+    else:
+        assert curve["x"] == [0.0, 1.0, 1.0]
+        assert curve["y"] == [1.0, 1.0, 0.5]
+    assert "AUC=1.0000" in payload["opts"]["title"]
+    np.testing.assert_array_equal(scores, original)
